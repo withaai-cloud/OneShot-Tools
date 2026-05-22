@@ -462,32 +462,75 @@ def extract_absa_transactions_text(text):
     return transactions
 
 def extract_standard_bank_transactions(text):
-    """Extract transactions from Standard Bank statement text"""
-    transactions = []
-    lines = text.split('\n')
-    date_pattern = re.compile(r'^\d{2}\s+\w{3}\s+\d{2}')
-    amount_pattern = re.compile(r'[-+]?\d{1,3}(?:,\d{3})*\.\d{2}')
+    """Extract transactions from Standard Bank statement — signed amounts, date per line"""
+    lines = [l.strip() for l in text.split('\n')]
 
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        date_match = date_pattern.match(line)
-        if date_match:
-            amounts = amount_pattern.findall(line)
-            if amounts:
-                date_str = parse_fnb_date(date_match.group())
-                description_start = date_match.end()
-                description = line[description_start:].strip()
-                for amt in amounts:
-                    description = description.replace(amt, '').strip()
-                amount_str = amounts[0].replace(',', '')
-                try:
-                    amount = float(amount_str)
-                    transactions.append((date_str, description, amount))
-                except ValueError:
+    date_re = re.compile(r'^(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{2})$', re.IGNORECASE)
+    amount_re = re.compile(r'^-?\d{1,3}(?:,\d{3})*\.\d{2}$')
+
+    months = {'Jan':'01','Feb':'02','Mar':'03','Apr':'04','May':'05','Jun':'06',
+              'Jul':'07','Aug':'08','Sep':'09','Oct':'10','Nov':'11','Dec':'12'}
+
+    skip_starts = ['Customer Care', 'Website', 'The Standard', 'We subscribe',
+                   'Pg ', 'Statement Summary', 'Please verify', "Today's",
+                   'Available Balance', '051001', 'Account number', 'Account holder',
+                   'Product name', 'STANDARD BANK', 'VRYHEID', '3 month',
+                   'From:', 'To:', 'Payments', 'Deposits', 'Balance',
+                   'Date', 'Description', 'Transaction details']
+
+    transactions = []
+    i = 0
+
+    while i < len(lines):
+        line = lines[i]
+        dm = date_re.match(line)
+
+        if dm:
+            day, mon, yr = dm.group(1), dm.group(2).capitalize(), dm.group(3)
+            date_str = f"{day.zfill(2)}/{months[mon]}/20{yr}"
+            i += 1
+
+            block = []
+            while i < len(lines):
+                nl = lines[i]
+                if date_re.match(nl):
+                    break
+                if any(nl.startswith(sk) for sk in skip_starts):
+                    break
+                block.append(nl)
+                i += 1
+
+            if not block:
+                continue
+            if 'OPENING BALANCE' in ' '.join(block):
+                continue
+
+            amounts = []
+            desc_parts = []
+            for bl in block:
+                if not bl:
+                    continue
+                if amount_re.match(bl):
+                    amounts.append(bl)
+                elif any(bl.startswith(sk) for sk in skip_starts):
                     pass
+                else:
+                    desc_parts.append(bl)
+
+            if len(amounts) < 2:
+                continue
+
+            txn_amount = float(amounts[0].replace(',', ''))
+            description = desc_parts[0] if desc_parts else ''
+            if not description:
+                continue
+
+            transactions.append((date_str, description, txn_amount))
+        else:
+            i += 1
+
     return transactions
+
 
 def extract_transactions_from_pdf(filepath, invert_amounts=False):
     """Main extraction function — detects PDF type and uses correct method"""
