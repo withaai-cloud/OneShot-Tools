@@ -241,14 +241,15 @@ def extract_via_vision(pdf_path):
 # ─────────────────────────────────────────────
 
 def detect_bank(text):
-    """Detect bank from PDF text"""
+    """Detect bank from PDF text — check most specific patterns first"""
     text_lower = text.lower()
-    if 'absa' in text_lower or 'tjekrekeningstaat' in text_lower:
-        return 'ABSA'
-    elif 'standard bank' in text_lower or 'standardbank' in text_lower:
+    # Standard Bank must come first — its statements can contain 'absa' in transaction descriptions
+    if 'standard bank' in text_lower or 'www.standardbank.co.za' in text_lower:
         return 'STANDARD'
-    elif 'fnb' in text_lower or 'first national bank' in text_lower:
+    elif 'fnb' in text_lower or 'first national bank' in text_lower or 'fnb.co.za' in text_lower:
         return 'FNB'
+    elif 'absa' in text_lower or 'tjekrekeningstaat' in text_lower:
+        return 'ABSA'
     return 'FNB'
 
 def extract_fnb_transactions(text):
