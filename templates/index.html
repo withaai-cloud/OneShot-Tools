@@ -1,142 +1,324 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Bank Statement Converter | OneShot Tools</title>
-<style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f0f4f8; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
-  .card { background: #fff; border-radius: 16px; box-shadow: 0 4px 24px rgba(0,0,0,0.10); max-width: 520px; width: 100%; padding: 40px 36px; }
-  h1 { font-size: 22px; font-weight: 700; color: #1a2744; margin-bottom: 4px; }
-  .subtitle { font-size: 14px; color: #6b7a99; margin-bottom: 28px; }
-  .banks { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 24px; }
-  .bank-badge { background: #eef2ff; color: #3b5bdb; font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 20px; }
-  .bank-badge.new { background: #d3f9d8; color: #2b8a3e; }
-  label { display: block; font-size: 13px; font-weight: 600; color: #374151; margin-bottom: 8px; }
-  .drop-zone { border: 2px dashed #c7d2fe; border-radius: 12px; padding: 32px 20px; text-align: center; cursor: pointer; transition: all 0.2s; background: #f8f9ff; }
-  .drop-zone:hover, .drop-zone.dragover { border-color: #4f46e5; background: #eef2ff; }
-  .drop-icon { font-size: 32px; margin-bottom: 8px; }
-  .drop-text { font-size: 14px; color: #6b7a99; }
-  .drop-text strong { color: #4f46e5; }
-  #file-input { display: none; }
-  .file-name { margin-top: 10px; font-size: 13px; color: #374151; font-weight: 500; }
-  .options { margin: 20px 0; display: flex; align-items: center; gap: 10px; }
-  .options input[type=checkbox] { width: 16px; height: 16px; accent-color: #4f46e5; cursor: pointer; }
-  .options label { margin: 0; font-size: 13px; font-weight: 400; color: #374151; cursor: pointer; }
-  .btn { width: 100%; padding: 13px; background: #4f46e5; color: #fff; border: none; border-radius: 10px; font-size: 15px; font-weight: 600; cursor: pointer; transition: background 0.2s; margin-top: 8px; }
-  .btn:hover { background: #4338ca; }
-  .btn:disabled { background: #a5b4fc; cursor: not-allowed; }
-  .status { margin-top: 16px; padding: 12px 16px; border-radius: 8px; font-size: 13px; display: none; }
-  .status.success { background: #d1fae5; color: #065f46; display: block; }
-  .status.error { background: #fee2e2; color: #991b1b; display: block; }
-  .status.loading { background: #e0e7ff; color: #3730a3; display: block; }
-  .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #a5b4fc; border-top-color: #4f46e5; border-radius: 50%; animation: spin 0.7s linear infinite; vertical-align: middle; margin-right: 6px; }
-  @keyframes spin { to { transform: rotate(360deg); } }
-  .note { margin-top: 20px; padding: 12px 14px; background: #fffbeb; border-radius: 8px; font-size: 12px; color: #92400e; line-height: 1.5; }
-</style>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Bank Statement Converter - OneShot Tools</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f7fa; color: #333; min-height: 100vh; }
+
+        .navbar { background: #1a1a2e; padding: 16px 24px; display: flex; align-items: center; gap: 16px; }
+        .navbar h1 { color: #fff; font-size: 20px; font-weight: 700; }
+        .nav-badge { background: #e94560; color: #fff; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 12px; text-transform: uppercase; letter-spacing: 0.5px; }
+
+        .main-content { max-width: 800px; margin: 40px auto; padding: 0 20px; }
+
+        .tool-header { text-align: center; margin-bottom: 32px; }
+        .tool-icon-large { font-size: 48px; margin-bottom: 12px; }
+        .tool-header h2 { font-size: 28px; font-weight: 700; color: #1a1a2e; margin-bottom: 8px; }
+        .tool-subtitle { color: #666; font-size: 16px; }
+
+        .converter-container { display: grid; grid-template-columns: 1fr 320px; gap: 24px; }
+        @media (max-width: 700px) { .converter-container { grid-template-columns: 1fr; } }
+
+        .converter-main { background: #fff; border-radius: 12px; box-shadow: 0 2px 12px rgba(0,0,0,0.08); padding: 28px; }
+
+        .upload-area {
+            border: 2px dashed #c5cae9; border-radius: 10px; padding: 36px 20px;
+            text-align: center; cursor: pointer; transition: all 0.2s; background: #f8f9ff;
+            margin-bottom: 20px;
+        }
+        .upload-area:hover, .upload-area.dragover { border-color: #3f51b5; background: #e8eaf6; }
+        .upload-area .upload-icon { font-size: 36px; margin-bottom: 10px; }
+        .upload-area h3 { font-size: 16px; color: #3f51b5; margin-bottom: 6px; }
+        .upload-area p { font-size: 13px; color: #888; }
+        #fileInput { display: none; }
+
+        .file-list { margin-bottom: 16px; }
+        .file-item {
+            display: flex; align-items: center; justify-content: space-between;
+            background: #f0f4ff; border-radius: 8px; padding: 10px 14px;
+            margin-bottom: 8px; font-size: 14px;
+        }
+        .file-item .file-name { display: flex; align-items: center; gap: 8px; }
+        .file-item .remove-file { background: none; border: none; color: #e53935; cursor: pointer; font-size: 18px; padding: 0 4px; line-height: 1; }
+
+        .options { background: #f8f9ff; border-radius: 10px; padding: 18px; margin-bottom: 20px; }
+        .option-group { margin-bottom: 14px; }
+        .option-group:last-child { margin-bottom: 0; }
+        .option-label { font-size: 13px; font-weight: 600; color: #444; display: block; margin-bottom: 8px; }
+        .format-group { display: flex; gap: 10px; }
+        .format-btn {
+            display: flex; align-items: center; gap: 6px; padding: 8px 16px;
+            border: 2px solid #c5cae9; border-radius: 8px; cursor: pointer; font-size: 14px;
+            background: #fff; transition: all 0.15s;
+        }
+        .format-btn:has(input:checked) { border-color: #3f51b5; background: #e8eaf6; color: #3f51b5; font-weight: 600; }
+        .format-btn input { display: none; }
+
+        .checkbox-label { display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 14px; }
+        .checkbox-label input { width: 16px; height: 16px; accent-color: #3f51b5; cursor: pointer; }
+        .option-help { font-size: 12px; color: #888; margin-top: 4px; }
+
+        .btn { width: 100%; padding: 14px; background: #3f51b5; color: #fff; border: none; border-radius: 10px; font-size: 16px; font-weight: 600; cursor: pointer; transition: background 0.2s; }
+        .btn:hover { background: #303f9f; }
+        .btn:disabled { background: #9fa8da; cursor: not-allowed; }
+
+        .loading { display: none; text-align: center; padding: 24px 0; }
+        .spinner { width: 40px; height: 40px; border: 4px solid #e8eaf6; border-top-color: #3f51b5; border-radius: 50%; animation: spin 0.8s linear infinite; margin: 0 auto 12px; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        .loading p { color: #666; font-size: 14px; }
+
+        .error-box { display: none; background: #ffebee; border: 1px solid #ef9a9a; border-radius: 8px; padding: 14px 16px; color: #c62828; font-size: 14px; margin-top: 16px; }
+
+        .results { display: none; margin-top: 20px; }
+        .result-item { background: #e8f5e9; border-radius: 8px; padding: 14px 16px; margin-bottom: 10px; }
+        .result-item .result-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+        .result-item .result-name { font-size: 14px; font-weight: 600; color: #2e7d32; }
+        .result-item .result-count { font-size: 13px; color: #555; }
+        .result-item .download-btn { background: #43a047; color: #fff; border: none; border-radius: 6px; padding: 7px 14px; font-size: 13px; font-weight: 600; cursor: pointer; }
+        .result-item .download-btn:hover { background: #388e3c; }
+        .combined-result { background: #e3f2fd; }
+        .combined-result .result-name { color: #1565c0; }
+        .combined-result .download-btn { background: #1e88e5; }
+        .combined-result .download-btn:hover { background: #1565c0; }
+
+        /* Sidebar */
+        .converter-sidebar { display: flex; flex-direction: column; gap: 16px; }
+        .sidebar-card { background: #fff; border-radius: 12px; box-shadow: 0 2px 12px rgba(0,0,0,0.08); padding: 20px; }
+        .sidebar-card h4 { font-size: 14px; font-weight: 700; color: #1a1a2e; margin-bottom: 12px; }
+        .bank-item { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #444; margin-bottom: 8px; }
+        .bank-item .check { color: #43a047; font-weight: 700; }
+        .bank-item .new-badge { background: #e8f5e9; color: #2e7d32; font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 10px; }
+        .how-step { display: flex; gap: 10px; margin-bottom: 10px; align-items: flex-start; }
+        .step-num { background: #3f51b5; color: #fff; border-radius: 50%; width: 22px; height: 22px; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; flex-shrink: 0; margin-top: 1px; }
+        .step-text { font-size: 13px; color: #555; line-height: 1.4; }
+        .note-box { background: #fff8e1; border-radius: 8px; padding: 12px; font-size: 12px; color: #795548; line-height: 1.5; }
+    </style>
 </head>
 <body>
-<div class="card">
-  <h1>📊 Bank Statement Converter</h1>
-  <p class="subtitle">Convert PDF bank statements to Excel in seconds</p>
+    <nav class="navbar">
+        <h1>⚡ OneShot Tools</h1>
+        <span class="nav-badge">Bank Converter</span>
+    </nav>
 
-  <div class="banks">
-    <span class="bank-badge">FNB</span>
-    <span class="bank-badge">ABSA</span>
-    <span class="bank-badge">Standard Bank</span>
-    <span class="bank-badge new">✨ Capitec</span>
-  </div>
+    <main class="main-content">
+        <div class="tool-header">
+            <div class="tool-icon-large">📊</div>
+            <h2>Bank Statement Converter</h2>
+            <p class="tool-subtitle">Convert PDF bank statements to Excel or CSV. Dates, descriptions and amounts are extracted automatically.</p>
+        </div>
 
-  <label for="file-input">Upload Statement</label>
-  <div class="drop-zone" id="drop-zone">
-    <div class="drop-icon">📄</div>
-    <div class="drop-text">Drop your statement here or <strong>browse</strong></div>
-    <div class="drop-text" style="font-size:12px; margin-top:4px;">PDF • Capitec ZIP files supported</div>
-    <input type="file" id="file-input" accept=".pdf,.zip">
-    <div class="file-name" id="file-name"></div>
-  </div>
+        <div class="converter-container">
+            <!-- Main converter -->
+            <div class="converter-main">
+                <div class="upload-area" id="uploadArea" onclick="document.getElementById('fileInput').click()">
+                    <div class="upload-icon">📁</div>
+                    <h3>Click to upload or drag &amp; drop PDFs here</h3>
+                    <p>Supports FNB, ABSA, Standard Bank, Capitec &bull; Multiple files allowed</p>
+                </div>
+                <input type="file" id="fileInput" accept=".pdf" multiple>
 
-  <div class="options">
-    <input type="checkbox" id="invert" name="invert">
-    <label for="invert">Invert amounts (flip debit/credit signs)</label>
-  </div>
+                <div class="file-list" id="fileList"></div>
 
-  <button class="btn" id="convert-btn" disabled>Convert to Excel</button>
+                <div class="options">
+                    <div class="option-group">
+                        <span class="option-label">Output Format</span>
+                        <div class="format-group">
+                            <label class="format-btn">
+                                <input type="radio" name="format" value="xlsx" checked> 📊 Excel (.xlsx)
+                            </label>
+                            <label class="format-btn">
+                                <input type="radio" name="format" value="csv"> 📄 CSV (.csv)
+                            </label>
+                        </div>
+                    </div>
+                    <div class="option-group">
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="invertAmounts">
+                            Invert amounts (flip +/-)
+                        </label>
+                        <p class="option-help">Use this if your accounting software expects flipped signs</p>
+                    </div>
+                </div>
 
-  <div class="status" id="status"></div>
+                <button class="btn" id="convertBtn" onclick="startConvert()" disabled>
+                    Convert Statement
+                </button>
 
-  <div class="note">
-    💡 <strong>Capitec:</strong> Upload the statement file as downloaded from Capitec Business Online — it will be recognised automatically even if it has a .pdf extension.
-  </div>
-</div>
+                <div class="loading" id="loading">
+                    <div class="spinner"></div>
+                    <p id="loadingText">Processing your statement…</p>
+                </div>
+
+                <div class="error-box" id="errorBox"></div>
+
+                <div class="results" id="results"></div>
+            </div>
+
+            <!-- Sidebar -->
+            <div class="converter-sidebar">
+                <div class="sidebar-card">
+                    <h4>Supported Banks</h4>
+                    <div class="bank-item"><span class="check">✓</span> FNB</div>
+                    <div class="bank-item"><span class="check">✓</span> ABSA</div>
+                    <div class="bank-item"><span class="check">✓</span> Standard Bank</div>
+                    <div class="bank-item"><span class="check">✓</span> Capitec <span class="new-badge">NEW</span></div>
+                </div>
+                <div class="sidebar-card">
+                    <h4>How It Works</h4>
+                    <div class="how-step"><div class="step-num">1</div><div class="step-text">Upload one or more PDF bank statements</div></div>
+                    <div class="how-step"><div class="step-num">2</div><div class="step-text">Choose Excel or CSV output format</div></div>
+                    <div class="how-step"><div class="step-num">3</div><div class="step-text">Download your converted file(s)</div></div>
+                </div>
+                <div class="note-box">
+                    💡 <strong>Capitec tip:</strong> Upload the file as downloaded from Capitec Business Online — it's automatically detected even if it shows a .pdf extension.
+                </div>
+            </div>
+        </div>
+    </main>
 
 <script>
-const dropZone = document.getElementById('drop-zone');
-const fileInput = document.getElementById('file-input');
-const fileNameEl = document.getElementById('file-name');
-const convertBtn = document.getElementById('convert-btn');
-const statusEl = document.getElementById('status');
-let selectedFile = null;
+let selectedFiles = [];
 
-dropZone.addEventListener('click', () => fileInput.click());
-dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('dragover'); });
-dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
-dropZone.addEventListener('drop', e => {
-  e.preventDefault();
-  dropZone.classList.remove('dragover');
-  const file = e.dataTransfer.files[0];
-  if (file) setFile(file);
-});
-fileInput.addEventListener('change', () => {
-  if (fileInput.files[0]) setFile(fileInput.files[0]);
-});
+const uploadArea = document.getElementById('uploadArea');
+const fileInput = document.getElementById('fileInput');
+const fileList = document.getElementById('fileList');
+const convertBtn = document.getElementById('convertBtn');
+const loading = document.getElementById('loading');
+const loadingText = document.getElementById('loadingText');
+const errorBox = document.getElementById('errorBox');
+const resultsDiv = document.getElementById('results');
 
-function setFile(file) {
-  selectedFile = file;
-  fileNameEl.textContent = '📎 ' + file.name;
-  convertBtn.disabled = false;
-  statusEl.style.display = 'none';
-  statusEl.className = 'status';
+// Drag and drop
+uploadArea.addEventListener('dragover', e => { e.preventDefault(); uploadArea.classList.add('dragover'); });
+uploadArea.addEventListener('dragleave', () => uploadArea.classList.remove('dragover'));
+uploadArea.addEventListener('drop', e => {
+    e.preventDefault();
+    uploadArea.classList.remove('dragover');
+    addFiles([...e.dataTransfer.files]);
+});
+fileInput.addEventListener('change', () => addFiles([...fileInput.files]));
+
+function addFiles(files) {
+    files.forEach(f => {
+        if (!selectedFiles.find(x => x.name === f.name && x.size === f.size)) {
+            selectedFiles.push(f);
+        }
+    });
+    renderFileList();
+    convertBtn.disabled = selectedFiles.length === 0;
+    fileInput.value = '';
 }
 
-convertBtn.addEventListener('click', async () => {
-  if (!selectedFile) return;
+function removeFile(index) {
+    selectedFiles.splice(index, 1);
+    renderFileList();
+    convertBtn.disabled = selectedFiles.length === 0;
+}
 
-  convertBtn.disabled = true;
-  statusEl.className = 'status loading';
-  statusEl.innerHTML = '<span class="spinner"></span>Processing your statement… This may take a minute for multi-page Capitec statements.';
+function renderFileList() {
+    fileList.innerHTML = selectedFiles.map((f, i) => `
+        <div class="file-item">
+            <div class="file-name">📄 ${f.name}</div>
+            <button class="remove-file" onclick="removeFile(${i})">×</button>
+        </div>`).join('');
+}
 
-  const fd = new FormData();
-  fd.append('file', selectedFile);
-  fd.append('invert_amounts', document.getElementById('invert').checked ? 'true' : 'false');
+async function startConvert() {
+    if (selectedFiles.length === 0) return;
 
-  try {
-    const res = await fetch('/convert', { method: 'POST', body: fd });
-    if (res.ok) {
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      const cd = res.headers.get('Content-Disposition') || '';
-      const fnMatch = cd.match(/filename="?([^"]+)"?/);
-      a.download = fnMatch ? fnMatch[1] : 'transactions.xlsx';
-      a.href = url;
-      a.click();
-      URL.revokeObjectURL(url);
-      statusEl.className = 'status success';
-      statusEl.textContent = '✅ Done! Your Excel file has been downloaded.';
-    } else {
-      const data = await res.json();
-      statusEl.className = 'status error';
-      statusEl.textContent = '❌ ' + (data.error || 'Conversion failed. Please try again.');
+    errorBox.style.display = 'none';
+    resultsDiv.style.display = 'none';
+    loading.style.display = 'block';
+    convertBtn.disabled = true;
+
+    const format = document.querySelector('input[name="format"]:checked').value;
+    const invert = document.getElementById('invertAmounts').checked;
+
+    loadingText.textContent = selectedFiles.length > 1
+        ? `Processing ${selectedFiles.length} statements… This may take a moment.`
+        : 'Processing your statement…';
+
+    const formData = new FormData();
+    selectedFiles.forEach(f => formData.append('files[]', f));
+    formData.append('output_format', format);
+    formData.append('invert_amounts', invert);
+
+    try {
+        const res = await fetch('/convert', { method: 'POST', body: formData });
+        const data = await res.json();
+
+        loading.style.display = 'none';
+
+        if (!res.ok || !data.success) {
+            errorBox.textContent = '❌ ' + (data.error || 'Conversion failed. Please try again.');
+            errorBox.style.display = 'block';
+            convertBtn.disabled = false;
+            return;
+        }
+
+        displayResults(data, format);
+
+    } catch (err) {
+        loading.style.display = 'none';
+        errorBox.textContent = '❌ Network error: ' + err.message;
+        errorBox.style.display = 'block';
+        convertBtn.disabled = false;
     }
-  } catch (err) {
-    statusEl.className = 'status error';
-    statusEl.textContent = '❌ Network error: ' + err.message;
-  }
+}
 
-  convertBtn.disabled = false;
-});
+function downloadBase64(base64, filename, mime) {
+    const a = document.createElement('a');
+    a.href = `data:${mime};base64,${base64}`;
+    a.download = filename;
+    a.click();
+}
+
+function getMime(format) {
+    return format === 'csv'
+        ? 'text/csv'
+        : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+}
+
+function displayResults(data, format) {
+    let html = '';
+
+    if (data.multiple) {
+        data.files.forEach(f => {
+            html += `<div class="result-item">
+                <div class="result-header">
+                    <span class="result-name">✅ ${f.original}</span>
+                    <button class="download-btn" onclick="downloadBase64('${f.file_data}','${f.output}','${getMime(format)}')">⬇ Download</button>
+                </div>
+                <div class="result-count">${f.transactions} transactions extracted</div>
+            </div>`;
+        });
+        if (data.combined_data) {
+            html += `<div class="result-item combined-result">
+                <div class="result-header">
+                    <span class="result-name">📦 Combined File (${data.total_transactions} total)</span>
+                    <button class="download-btn" onclick="downloadBase64('${data.combined_data}','${data.combined_file}','${getMime(format)}')">⬇ Download All</button>
+                </div>
+                <div class="result-count">All statements merged into one file</div>
+            </div>`;
+        }
+    } else {
+        const f = data;
+        html = `<div class="result-item">
+            <div class="result-header">
+                <span class="result-name">✅ Conversion complete</span>
+                <button class="download-btn" onclick="downloadBase64('${f.file_data}','${f.file}','${getMime(format)}')">⬇ Download</button>
+            </div>
+            <div class="result-count">${f.transactions} transactions extracted</div>
+        </div>`;
+    }
+
+    resultsDiv.innerHTML = html;
+    resultsDiv.style.display = 'block';
+    convertBtn.disabled = false;
+}
 </script>
 </body>
 </html>

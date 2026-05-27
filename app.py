@@ -4,63 +4,48 @@ OneShot Tools - Bank Statement Converter
 Supports: FNB, ABSA, Standard Bank, Capitec
 """
 
-import os
-import re
-import io
-import json
-import base64
-import zipfile
-import tempfile
-import logging
+import os, re, io, json, base64, zipfile, csv, tempfile, logging
 from datetime import datetime
 
 import anthropic
-from flask import Flask, request, jsonify, send_file, render_template
+from flask import Flask, request, jsonify, render_template
 from openpyxl import Workbook
-from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.styles import Font, PatternFill, Alignment
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = Flask(__name__, template_folder=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'templates'))
+app = Flask(__name__,
+    template_folder=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'templates'))
 app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024  # 50MB
 
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────
 # Bank detection
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────
+
+def is_capitec_zip(file_bytes):
+    return file_bytes[:2] == b'PK'
 
 def detect_bank(text):
-    """Detect bank from PDF text — check most specific patterns first."""
-    text_lower = text.lower()
-    if 'capitec' in text_lower or 'capitecbank' in text_lower:
+    t = text.lower()
+    if 'capitec' in t:
         return 'CAPITEC'
-    if 'standard bank' in text_lower or 'www.standardbank.co.za' in text_lower:
+    if 'standard bank' in t or 'www.standardbank.co.za' in t:
         return 'STANDARD'
-    if 'fnb' in text_lower or 'first national bank' in text_lower or 'fnb.co.za' in text_lower:
+    if 'fnb' in t or 'first national bank' in t or 'fnb.co.za' in t:
         return 'FNB'
-    if 'absa' in text_lower or 'tjekrekeningstaat' in text_lower:
+    if 'absa' in t or 'tjekrekeningstaat' in t:
         return 'ABSA'
     return 'UNKNOWN'
 
-
-def is_capitec_zip(file_bytes):
-    """Check if uploaded file is a Capitec ZIP-of-JPEGs disguised as PDF."""
-    return file_bytes[:2] == b'PK'
-
-
-# ---------------------------------------------------------------------------
-# Capitec parser — Vision API on ZIP-of-JPEGs
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────
+# Capitec parser (ZIP of JPEGs)
+# ─────────────────────────────────────────────
 
 def extract_capitec_transactions(file_bytes, invert_amounts=False):
-    """
-    Capitec statements are ZIP archives containing JPEG page images.
-    Primary: Claude Vision API. Fallback: pytesseract OCR with positional alignment.
-    """
     transactions = []
-
     if not zipfile.is_zipfile(io.BytesIO(file_bytes)):
-        logger.error("Capitec file is not a ZIP archive")
+        logger.error("Capitec file is not a valid ZIP")
         return transactions
 
     with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
@@ -68,7 +53,7 @@ def extract_capitec_transactions(file_bytes, invert_amounts=False):
             [n for n in zf.namelist() if n.lower().endswith(('.jpg', '.jpeg', '.png'))],
             key=lambda x: int(re.sub(r'\D', '', x) or '0')
         )
-        logger.info(f"Capitec ZIP contains {len(page_files)} page images")
+        logger.info(f"Capitec: {len(page_files)} page images")
         page_images = [(name, zf.read(name)) for name in page_files]
 
     api_key = os.environ.get('ANTHROPIC_API_KEY', '')
@@ -76,35 +61,30 @@ def extract_capitec_transactions(file_bytes, invert_amounts=False):
         transactions = _capitec_via_vision(page_images, invert_amounts)
         if transactions:
             return transactions
-        logger.warning("Vision API returned 0 transactions — falling back to OCR")
+        logger.warning("Vision API returned 0 — falling back to OCR")
 
-    transactions = _capitec_via_ocr(page_images, invert_amounts)
-    logger.info(f"Capitec OCR total: {len(transactions)} transactions")
-    return transactions
+    return _capitec_via_ocr(page_images, invert_amounts)
 
 
 def _capitec_via_vision(page_images, invert_amounts):
-    """Extract Capitec transactions using Claude Vision API."""
     client = anthropic.Anthropic()
     transactions = []
-
     prompt = (
         "This is a page from a Capitec Bank business account statement.\n\n"
         "Table columns: Post Date | Trans. Date | Description | Reference | Fees | Amount | Balance\n\n"
         "Extract every transaction row. Output one JSON object per line:\n"
         '{"date": "DD/MM/YYYY", "description": "Description - Reference", "amount": "NUMBER"}\n\n'
         "Rules:\n"
-        "- date: Post Date column, convert 2-digit year to 4-digit (02/08/25 -> 02/08/2025)\n"
-        "- description: combine Description and Reference. If Reference starts with 000000000 (long number), "
-        "use only the merchant name part after that number.\n"
+        "- date: Post Date, convert 2-digit year to 4-digit (02/08/25 -> 02/08/2025)\n"
+        "- description: Description + Reference combined. If Reference is a long 000... number, "
+        "use only the merchant name part after it.\n"
         "- amount: Amount column only (NOT Balance). Positive = credit, negative = debit. "
-        "Remove spaces in numbers. No + sign prefix. No currency symbol.\n"
-        "- SKIP: Balance brought forward, Interest Rate, header/footer rows.\n\n"
+        "Remove spaces ('+3 250.00' -> '3250.00'). No + prefix. No currency symbol.\n"
+        "- SKIP: Balance brought forward, Interest Rate, headers, footers.\n\n"
         "Output ONLY valid JSON lines, no other text."
     )
-
     for page_name, page_bytes in page_images:
-        page_b64 = base64.standard_b64encode(page_bytes).decode('utf-8')
+        page_b64 = base64.standard_b64encode(page_bytes).decode()
         try:
             response = client.messages.create(
                 model="claude-sonnet-4-20250514",
@@ -114,44 +94,39 @@ def _capitec_via_vision(page_images, invert_amounts):
                     {"type": "text", "text": prompt}
                 ]}]
             )
-            raw = response.content[0].text.strip()
-            logger.info(f"Vision page {page_name}: {len(raw.splitlines())} lines returned")
-
-            for line in raw.splitlines():
+            for line in response.content[0].text.strip().splitlines():
                 line = line.strip()
                 if not line.startswith('{'):
                     continue
                 try:
                     obj = json.loads(line)
                     date = obj.get('date', '').strip()
-                    description = obj.get('description', '').strip()
-                    amount_str = str(obj.get('amount', '')).strip()
-                    if not date or not amount_str:
+                    desc = obj.get('description', '').strip()
+                    amt = str(obj.get('amount', '')).strip().replace(' ', '').replace('+', '').rstrip('.,;)')
+                    if not date or not amt:
                         continue
-                    amount_str = amount_str.replace(' ', '').replace('+', '').rstrip('.,;)')
                     try:
-                        amt_val = float(amount_str.replace(',', ''))
+                        v = float(amt.replace(',', ''))
                         if invert_amounts:
-                            amt_val = -amt_val
-                        amount_str = f"{amt_val:,.2f}"
+                            v = -v
+                        amt = f"{v:,.2f}"
                     except ValueError:
                         pass
-                    transactions.append({'Date': date, 'Description': description, 'Amount': amount_str})
+                    transactions.append({'Date': date, 'Description': desc, 'Amount': amt})
                 except json.JSONDecodeError:
-                    logger.warning(f"Bad JSON line: {line[:80]}")
+                    pass
         except Exception as e:
-            logger.error(f"Vision API error on {page_name}: {e}")
-
+            logger.error(f"Vision error on {page_name}: {e}")
+    logger.info(f"Capitec Vision: {len(transactions)} transactions")
     return transactions
 
 
 def _capitec_via_ocr(page_images, invert_amounts):
-    """OCR-based Capitec parser using pytesseract with positional word alignment."""
     try:
         import pytesseract
         from PIL import Image as PilImage
     except ImportError:
-        logger.error("pytesseract/Pillow not available for OCR fallback")
+        logger.error("pytesseract/Pillow not available")
         return []
 
     transactions = []
@@ -160,98 +135,81 @@ def _capitec_via_ocr(page_images, invert_amounts):
     for page_name, page_bytes in page_images:
         img = PilImage.open(io.BytesIO(page_bytes))
         img_w = img.size[0]
-
         word_data = pytesseract.image_to_data(img, output_type=pytesseract.Output.DICT, config='--psm 6')
 
         rows = {}
         for i, word in enumerate(word_data['text']):
-            word_clean = word.strip()
-            if not word_clean or word_data['conf'][i] < 30:
+            wc = word.strip()
+            if not wc or word_data['conf'][i] < 30:
                 continue
-            top = word_data['top'][i]
-            left = word_data['left'][i]
-            row_key = round(top / 10) * 10
+            row_key = round(word_data['top'][i] / 10) * 10
             if row_key not in rows:
                 rows[row_key] = []
-            rows[row_key].append({'left': left, 'text': word_clean})
+            rows[row_key].append({'left': word_data['left'][i], 'text': wc})
 
         s = img_w / 900.0
 
         def col(words, x0, x1):
             return ' '.join(w['text'] for w in words if x0 * s <= w['left'] < x1 * s)
 
-        page_txns = []
         for top_key in sorted(rows.keys()):
-            row_words = sorted(rows[top_key], key=lambda w: w['left'])
-            post_date_text = col(row_words, 45, 130)
-            description_text = col(row_words, 175, 345)
-            reference_text = col(row_words, 345, 660)
-            amount_text = col(row_words, 715, 795)
+            rw = sorted(rows[top_key], key=lambda w: w['left'])
+            post_date = col(rw, 45, 130)
+            desc_text = col(rw, 175, 345)
+            ref_text  = col(rw, 345, 660)
+            amt_text  = col(rw, 715, 795)
 
-            dm = date_re.search(post_date_text.replace('(', '').replace(')', ''))
+            dm = date_re.search(post_date.replace('(', '').replace(')', ''))
             if not dm:
                 continue
+            d, m, y = dm.group(1).split('/')
+            full_date = f"{d}/{m}/20{y}"
 
-            d_val, m_val, y_val = dm.group(1).split('/')
-            full_date = f"{d_val}/{m_val}/20{y_val}"
-
-            raw_amt = amount_text.replace(' ', '').replace(',', '')
-            if raw_amt and raw_amt[0] == '4' and len(raw_amt) > 3:
-                raw_amt = '+' + raw_amt[1:]
-            amt_match = re.search(r'([+\-]?\d+\.\d{2})', raw_amt)
-            if not amt_match:
+            raw = amt_text.replace(' ', '').replace(',', '')
+            if raw and raw[0] == '4' and len(raw) > 3:
+                raw = '+' + raw[1:]
+            am = re.search(r'([+\-]?\d+\.\d{2})', raw)
+            if not am:
                 continue
+            amt_str = am.group(1).replace('+', '')
 
-            amount_val_str = amt_match.group(1).replace('+', '')
-
-            desc_parts = []
-            if description_text and description_text not in ('Post', 'Trans.', 'Trans,', 'Description', 'Date', 'Trans'):
-                desc_parts.append(description_text)
-            ref_clean = reference_text.strip()
-            if ref_clean and not re.match(r'^0{6,}', ref_clean) and ref_clean not in ('Reference', 'AUTH', 'Fees', 'Amount', 'Balance'):
-                if not re.match(r'^AUTH\s+ID', ref_clean):
-                    desc_parts.append(ref_clean)
-            desc = ' - '.join(desc_parts) if len(desc_parts) > 1 else (desc_parts[0] if desc_parts else description_text)
+            parts = []
+            if desc_text and desc_text not in ('Post', 'Trans.', 'Trans,', 'Description', 'Date'):
+                parts.append(desc_text)
+            if ref_text and not re.match(r'^0{6,}', ref_text) and ref_text not in ('Reference', 'Fees', 'Amount', 'Balance'):
+                if not re.match(r'^AUTH\s+ID', ref_text):
+                    parts.append(ref_text)
+            desc = ' - '.join(parts) if len(parts) > 1 else (parts[0] if parts else desc_text)
 
             try:
-                amt_float = float(amount_val_str.replace(',', ''))
+                v = float(amt_str.replace(',', ''))
                 if invert_amounts:
-                    amt_float = -amt_float
-                amount_val_str = f"{amt_float:,.2f}"
+                    v = -v
+                amt_str = f"{v:,.2f}"
             except ValueError:
                 pass
 
-            page_txns.append({'Date': full_date, 'Description': desc, 'Amount': amount_val_str})
+            transactions.append({'Date': full_date, 'Description': desc, 'Amount': amt_str})
 
-        transactions.extend(page_txns)
-        logger.info(f"OCR page {page_name}: {len(page_txns)} transactions")
-
+    logger.info(f"Capitec OCR: {len(transactions)} transactions")
     return transactions
 
-
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────
 # Standard Bank parser
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────
 
 def extract_standard_bank_transactions(pdf_path, invert_amounts=False):
-    """Parse Standard Bank statements — signed amounts, 'DD Mon YY' dates."""
     import pdfplumber
-
     transactions = []
-    month_map = {
-        'jan': '01', 'feb': '02', 'mar': '03', 'apr': '04',
-        'may': '05', 'jun': '06', 'jul': '07', 'aug': '08',
-        'sep': '09', 'oct': '10', 'nov': '11', 'dec': '12'
-    }
+    month_map = {'jan':'01','feb':'02','mar':'03','apr':'04','may':'05','jun':'06',
+                 'jul':'07','aug':'08','sep':'09','oct':'10','nov':'11','dec':'12'}
 
     def parse_date(s):
-        # e.g. "20 Feb 26" → "20/02/2026"
         m = re.match(r'(\d{1,2})\s+([A-Za-z]{3})\s+(\d{2,4})', s.strip())
         if m:
             day, mon, yr = m.group(1), m.group(2).lower(), m.group(3)
-            mm = month_map.get(mon, '00')
             yyyy = f"20{yr}" if len(yr) == 2 else yr
-            return f"{int(day):02d}/{mm}/{yyyy}"
+            return f"{int(day):02d}/{month_map.get(mon,'00')}/{yyyy}"
         return None
 
     date_pat = re.compile(r'^\d{1,2}\s+[A-Za-z]{3}\s+\d{2,4}$')
@@ -265,44 +223,46 @@ def extract_standard_bank_transactions(pdf_path, invert_amounts=False):
                 line = lines[i].strip()
                 if date_pat.match(line):
                     date_str = parse_date(line)
-                    desc_parts = []
-                    amount = None
+                    desc_parts, amount = [], None
                     j = i + 1
                     while j < len(lines) and j < i + 10:
                         nxt = lines[j].strip()
                         if amount_pat.match(nxt):
-                            amount = nxt
-                            j += 1
-                            break
+                            amount = nxt; j += 1; break
                         if nxt and not date_pat.match(nxt):
                             desc_parts.append(nxt)
                         j += 1
                     i = j
                     if date_str and amount and desc_parts:
-                        description = ' '.join(desc_parts[:1])  # first line only
+                        desc = desc_parts[0]
                         try:
-                            amt_val = float(amount.replace(',', ''))
-                            if invert_amounts:
-                                amt_val = -amt_val
-                            amount = f"{amt_val:,.2f}"
+                            v = float(amount.replace(',', ''))
+                            if invert_amounts: v = -v
+                            amount = f"{v:,.2f}"
                         except ValueError:
                             pass
-                        transactions.append({'Date': date_str, 'Description': description, 'Amount': amount})
+                        transactions.append({'Date': date_str, 'Description': desc, 'Amount': amount})
                 else:
                     i += 1
-
-    logger.info(f"Standard Bank: extracted {len(transactions)} transactions")
+    logger.info(f"Standard Bank: {len(transactions)} transactions")
     return transactions
 
-
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────
 # ABSA parser
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────
+
+ABSA_FIXES = {
+    'Ab/': 'Absa', 'B/nk': 'Bank', 'Tjekrekenin/staa/': 'Tjekrekeningstaat',
+    '/ekening': 'rekening', 'Kli/nt': 'Klient', 'Verwy/ing': 'Verwysing',
+}
+
+def fix_absa_text(text):
+    for wrong, right in ABSA_FIXES.items():
+        text = text.replace(wrong, right)
+    return text
 
 def extract_absa_transactions_text(pdf_path, invert_amounts=False):
-    """Parse ABSA Tjekrekeningstaat statements."""
     import pdfplumber
-
     transactions = []
     date_pat = re.compile(r'^\d{2}/\d{2}/\d{4}$')
     amount_pat = re.compile(r'^-?[\d,]+\.\d{2}$')
@@ -312,238 +272,186 @@ def extract_absa_transactions_text(pdf_path, invert_amounts=False):
             lines = (page.extract_text() or '').splitlines()
             i = 0
             while i < len(lines):
-                line = lines[i].strip()
+                line = fix_absa_text(lines[i].strip())
                 if date_pat.match(line):
                     date_str = line
-                    desc_parts = []
-                    amount = None
+                    desc_parts, amount = [], None
                     j = i + 1
                     while j < len(lines) and j < i + 15:
-                        nxt = lines[j].strip()
+                        nxt = fix_absa_text(lines[j].strip())
                         if amount_pat.match(nxt) and not desc_parts:
-                            j += 1
-                            continue
+                            j += 1; continue
                         if amount_pat.match(nxt) and desc_parts:
-                            amount = nxt
-                            j += 1
-                            break
+                            amount = nxt; j += 1; break
                         if nxt and not date_pat.match(nxt):
                             desc_parts.append(nxt)
                         j += 1
                     i = j
                     if date_str and amount and desc_parts:
-                        description = ' '.join(desc_parts)
+                        desc = ' '.join(desc_parts)
                         try:
-                            amt_val = float(amount.replace(',', ''))
-                            if invert_amounts:
-                                amt_val = -amt_val
-                            amount = f"{amt_val:,.2f}"
+                            v = float(amount.replace(',', ''))
+                            if invert_amounts: v = -v
+                            amount = f"{v:,.2f}"
                         except ValueError:
                             pass
-                        transactions.append({'Date': date_str, 'Description': description, 'Amount': amount})
+                        transactions.append({'Date': date_str, 'Description': desc, 'Amount': amount})
                 else:
                     i += 1
-
-    logger.info(f"ABSA: extracted {len(transactions)} transactions")
+    logger.info(f"ABSA: {len(transactions)} transactions")
     return transactions
 
-
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────
 # FNB parser
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────
 
 def extract_fnb_transactions(pdf_path, invert_amounts=False):
-    """Parse FNB statements."""
     import pdfplumber
-
     transactions = []
-    date_pat = re.compile(r'^\d{1,2}\s+\w{3}\s+\d{4}$|^\d{2}/\d{2}/\d{4}$')
-
     with pdfplumber.open(pdf_path) as pdf:
         for page in pdf.pages:
-            lines = (page.extract_text() or '').splitlines()
-            for line in lines:
-                # FNB often has date + desc + amount on one line
+            for line in (page.extract_text() or '').splitlines():
                 m = re.match(
                     r'(\d{2}\s+\w{3}\s+\d{4}|\d{2}/\d{2}/\d{4})\s+(.+?)\s+(-?[\d,]+\.\d{2})\s*$',
                     line.strip()
                 )
                 if m:
-                    date_str, description, amount = m.group(1), m.group(2).strip(), m.group(3)
+                    date_str, desc, amount = m.group(1), m.group(2).strip(), m.group(3)
                     try:
-                        amt_val = float(amount.replace(',', ''))
-                        if invert_amounts:
-                            amt_val = -amt_val
-                        amount = f"{amt_val:,.2f}"
+                        v = float(amount.replace(',', ''))
+                        if invert_amounts: v = -v
+                        amount = f"{v:,.2f}"
                     except ValueError:
                         pass
-                    transactions.append({'Date': date_str, 'Description': description, 'Amount': amount})
-
-    logger.info(f"FNB: extracted {len(transactions)} transactions")
+                    transactions.append({'Date': date_str, 'Description': desc, 'Amount': amount})
+    logger.info(f"FNB: {len(transactions)} transactions")
     return transactions
 
-
-# ---------------------------------------------------------------------------
-# Vision fallback (for image-only PDFs)
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────
+# Vision fallback for image-only PDFs
+# ─────────────────────────────────────────────
 
 def extract_via_vision(pdf_path, invert_amounts=False):
-    """Use Claude Vision API to extract transactions from image-only PDFs."""
     import pypdfium2 as pdfium
-
     transactions = []
     client = anthropic.Anthropic()
-
     doc = pdfium.PdfDocument(pdf_path)
-    for page_index in range(len(doc)):
-        page = doc[page_index]
+
+    for idx in range(len(doc)):
+        page = doc[idx]
         bitmap = page.render(scale=2)
         pil_image = bitmap.to_pil()
-
         buf = io.BytesIO()
         pil_image.save(buf, format='JPEG', quality=85)
-        img_b64 = base64.standard_b64encode(buf.getvalue()).decode('utf-8')
-
-        prompt = """Extract all bank transactions from this statement image.
-For each transaction output a JSON object on one line:
-{"date": "DD/MM/YYYY", "description": "...", "amount": "..."}
-Amount: positive for credits, negative for debits. No currency symbol.
-Skip headers, balance brought forward, and non-transaction rows.
-Output ONLY JSON lines."""
+        img_b64 = base64.standard_b64encode(buf.getvalue()).decode()
 
         try:
             response = client.messages.create(
-                model="claude-opus-4-5",
+                model="claude-sonnet-4-20250514",
                 max_tokens=4096,
                 messages=[{"role": "user", "content": [
                     {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": img_b64}},
-                    {"type": "text", "text": prompt}
+                    {"type": "text", "text": "Extract all bank transactions as JSON lines: {\"date\": \"DD/MM/YYYY\", \"description\": \"...\", \"amount\": \"...\"}. Positive = credit, negative = debit. No currency symbol. Skip headers and balance rows. Output ONLY JSON lines."}
                 ]}]
             )
-            raw = response.content[0].text.strip()
-            for line in raw.splitlines():
+            for line in response.content[0].text.strip().splitlines():
                 line = line.strip()
                 if not line.startswith('{'):
                     continue
                 try:
                     obj = json.loads(line)
-                    amount_str = obj.get('amount', '').strip().replace('+', '')
+                    amt = str(obj.get('amount', '')).replace('+', '')
                     try:
-                        amt_val = float(amount_str.replace(',', ''))
-                        if invert_amounts:
-                            amt_val = -amt_val
-                        amount_str = f"{amt_val:,.2f}"
+                        v = float(amt.replace(',', ''))
+                        if invert_amounts: v = -v
+                        amt = f"{v:,.2f}"
                     except ValueError:
                         pass
-                    transactions.append({
-                        'Date': obj.get('date', '').strip(),
-                        'Description': obj.get('description', '').strip(),
-                        'Amount': amount_str,
-                    })
+                    transactions.append({'Date': obj.get('date','').strip(), 'Description': obj.get('description','').strip(), 'Amount': amt})
                 except json.JSONDecodeError:
                     pass
         except Exception as e:
-            logger.error(f"Vision API error page {page_index}: {e}")
+            logger.error(f"Vision error page {idx}: {e}")
 
     return transactions
 
-
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────
 # Main extraction dispatcher
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────
 
 def extract_transactions(file_bytes, filename, invert_amounts=False):
-    """Detect bank and dispatch to the right parser."""
-
-    # --- Capitec: ZIP of JPEGs ---
     if is_capitec_zip(file_bytes):
-        logger.info("Detected Capitec statement (ZIP archive)")
+        logger.info("Detected Capitec (ZIP of images)")
         return extract_capitec_transactions(file_bytes, invert_amounts)
 
-    # --- Regular PDF ---
     import pdfplumber
-
     with tempfile.NamedTemporaryFile(suffix='.pdf', delete=False) as tmp:
         tmp.write(file_bytes)
         tmp_path = tmp.name
 
     try:
-        # Extract text to detect bank
         text = ''
         with pdfplumber.open(tmp_path) as pdf:
             for page in pdf.pages[:3]:
                 text += (page.extract_text() or '')
 
         bank = detect_bank(text)
-        logger.info(f"Detected bank: {bank}")
+        logger.info(f"Detected bank: {bank} for {filename}")
 
         if not text.strip():
-            logger.info("No text layer — using Vision API")
             return extract_via_vision(tmp_path, invert_amounts)
-
         if bank == 'STANDARD':
             return extract_standard_bank_transactions(tmp_path, invert_amounts)
-        elif bank == 'ABSA':
+        if bank == 'ABSA':
             return extract_absa_transactions_text(tmp_path, invert_amounts)
-        elif bank == 'FNB':
+        if bank == 'FNB':
             return extract_fnb_transactions(tmp_path, invert_amounts)
-        else:
-            logger.info(f"Unknown bank '{bank}' — using Vision API")
-            return extract_via_vision(tmp_path, invert_amounts)
+        return extract_via_vision(tmp_path, invert_amounts)
     finally:
         os.unlink(tmp_path)
 
+# ─────────────────────────────────────────────
+# Output generators
+# ─────────────────────────────────────────────
 
-# ---------------------------------------------------------------------------
-# Excel output
-# ---------------------------------------------------------------------------
-
-def create_excel(transactions, filename='transactions'):
+def create_excel_bytes(transactions):
     wb = Workbook()
     ws = wb.active
     ws.title = "Transactions"
-
-    header_font = Font(bold=True, color="FFFFFF")
-    header_fill = PatternFill("solid", fgColor="1B4F8A")
-    header_align = Alignment(horizontal="center")
-    thin = Side(style='thin', color='CCCCCC')
-    border = Border(left=thin, right=thin, top=thin, bottom=thin)
-
-    headers = ['Date', 'Description', 'Amount']
-    col_widths = [14, 60, 16]
-
-    for col, (header, width) in enumerate(zip(headers, col_widths), 1):
-        cell = ws.cell(row=1, column=col, value=header)
-        cell.font = header_font
-        cell.fill = header_fill
-        cell.alignment = header_align
-        cell.border = border
-        ws.column_dimensions[cell.column_letter].width = width
-
+    hdr_font = Font(bold=True, color="FFFFFF")
+    hdr_fill = PatternFill("solid", fgColor="1B4F8A")
+    for col, header in enumerate(['Date', 'Description', 'Amount'], 1):
+        c = ws.cell(row=1, column=col, value=header)
+        c.font = hdr_font
+        c.fill = hdr_fill
+        c.alignment = Alignment(horizontal='center')
+    ws.column_dimensions['A'].width = 14
+    ws.column_dimensions['B'].width = 60
+    ws.column_dimensions['C'].width = 16
     for row_num, t in enumerate(transactions, 2):
         ws.cell(row=row_num, column=1, value=t['Date'])
         ws.cell(row=row_num, column=2, value=t['Description'])
-
-        amount_str = t['Amount'].replace(',', '')
         try:
-            cell = ws.cell(row=row_num, column=3, value=float(amount_str))
-            cell.number_format = '#,##0.00'
-            cell.alignment = Alignment(horizontal='right')
-        except (ValueError, TypeError):
+            c = ws.cell(row=row_num, column=3, value=float(t['Amount'].replace(',', '')))
+            c.number_format = '#,##0.00'
+        except (ValueError, AttributeError):
             ws.cell(row=row_num, column=3, value=t['Amount'])
-
-    # Freeze header row
     ws.freeze_panes = 'A2'
-
     buf = io.BytesIO()
     wb.save(buf)
-    buf.seek(0)
-    return buf
+    return buf.getvalue()
 
 
-# ---------------------------------------------------------------------------
+def create_csv_bytes(transactions):
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=['Date', 'Description', 'Amount'])
+    writer.writeheader()
+    writer.writerows(transactions)
+    return buf.getvalue().encode('utf-8')
+
+# ─────────────────────────────────────────────
 # Flask routes
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────
 
 @app.route('/')
 def index():
@@ -552,33 +460,75 @@ def index():
 
 @app.route('/convert', methods=['POST'])
 def convert():
-    if 'file' not in request.files:
-        return jsonify({'error': 'No file uploaded'}), 400
+    if 'files[]' not in request.files:
+        return jsonify({'error': 'No files uploaded'}), 400
 
-    uploaded = request.files['file']
-    if not uploaded.filename:
-        return jsonify({'error': 'No file selected'}), 400
+    files = request.files.getlist('files[]')
+    if not files or not files[0].filename:
+        return jsonify({'error': 'No files selected'}), 400
 
+    output_format = request.form.get('output_format', 'xlsx').lower()
     invert = request.form.get('invert_amounts', 'false').lower() == 'true'
-    file_bytes = uploaded.read()
 
-    try:
-        transactions = extract_transactions(file_bytes, uploaded.filename, invert)
-    except Exception as e:
-        logger.error(f"Extraction error: {e}", exc_info=True)
-        return jsonify({'error': str(e)}), 500
+    output_files = []
+    all_transactions = []
 
-    if not transactions:
-        return jsonify({'error': 'No transactions found. Please check the statement format.'}), 400
+    for f in files:
+        filename = f.filename
+        file_bytes = f.read()
 
-    excel_buf = create_excel(transactions, uploaded.filename)
-    safe_name = re.sub(r'[^\w\-.]', '_', uploaded.filename.rsplit('.', 1)[0])
-    return send_file(
-        excel_buf,
-        mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        as_attachment=True,
-        download_name=f"{safe_name}_transactions.xlsx"
-    )
+        try:
+            transactions = extract_transactions(file_bytes, filename, invert)
+        except Exception as e:
+            logger.error(f"Error processing {filename}: {e}", exc_info=True)
+            return jsonify({'error': f"Failed to process {filename}: {str(e)}"}), 500
+
+        if not transactions:
+            return jsonify({'error': f"No transactions found in {filename}. Please check the format."}), 400
+
+        all_transactions.extend(transactions)
+
+        stem = re.sub(r'[^\w\-]', '_', filename.rsplit('.', 1)[0])
+        if output_format == 'csv':
+            out_bytes = create_csv_bytes(transactions)
+            out_name = f"{stem}.csv"
+        else:
+            out_bytes = create_excel_bytes(transactions)
+            out_name = f"{stem}_transactions.xlsx"
+
+        output_files.append({
+            'original': filename,
+            'output': out_name,
+            'transactions': len(transactions),
+            'file_data': base64.b64encode(out_bytes).decode()
+        })
+
+    if len(output_files) > 1:
+        # Also create combined file
+        if output_format == 'csv':
+            combined_bytes = create_csv_bytes(all_transactions)
+            combined_name = f"combined_transactions_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        else:
+            combined_bytes = create_excel_bytes(all_transactions)
+            combined_name = f"combined_transactions_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+
+        return jsonify({
+            'success': True,
+            'multiple': True,
+            'files': output_files,
+            'combined_file': combined_name,
+            'combined_data': base64.b64encode(combined_bytes).decode(),
+            'total_transactions': len(all_transactions)
+        })
+    else:
+        f = output_files[0]
+        return jsonify({
+            'success': True,
+            'multiple': False,
+            'file': f['output'],
+            'file_data': f['file_data'],
+            'transactions': f['transactions']
+        })
 
 
 @app.route('/health')
