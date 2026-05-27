@@ -69,34 +69,53 @@ def extract_capitec_transactions(file_bytes, invert_amounts=False):
 
 
 def _capitec_via_vision(page_images, invert_amounts):
+    """Extract Capitec transactions using Claude Vision API.
+    Sends all pages in a single API call to avoid Vercel timeout.
+    Pages are batched into groups of 10 to stay within token limits.
+    """
     client = anthropic.Anthropic()
     transactions = []
-    prompt = (
-        "This is a page from a Capitec Bank business account statement.\n\n"
-        "Table columns: Post Date | Trans. Date | Description | Reference | Fees | Amount | Balance\n\n"
-        "Extract every transaction row. Output one JSON object per line:\n"
+    BATCH_SIZE = 8  # pages per API call
+
+    prompt_prefix = (
+        "These are pages from a Capitec Bank business account statement.\n\n"
+        "Table columns on each page: Post Date | Trans. Date | Description | Reference | Fees | Amount | Balance\n\n"
+        "Extract EVERY transaction row from ALL pages shown. Output one JSON object per line:\n"
         '{"date": "DD/MM/YYYY", "description": "Description - Reference", "amount": "NUMBER"}\n\n'
         "Rules:\n"
         "- date: Post Date, convert 2-digit year to 4-digit (02/08/25 -> 02/08/2025)\n"
-        "- description: Description + Reference combined. If Reference is a long 000... number, "
-        "use only the merchant name part after it.\n"
-        "- amount: Amount column only (NOT Balance). Positive = credit, negative = debit. "
+        "- description: Description + Reference. If Reference starts with 000000000, use only merchant name after the numbers.\n"
+        "- amount: Amount column ONLY (NOT Balance). Positive = credit, negative = debit. "
         "Remove spaces ('+3 250.00' -> '3250.00'). No + prefix. No currency symbol.\n"
-        "- SKIP: Balance brought forward, Interest Rate, headers, footers.\n\n"
-        "Output ONLY valid JSON lines, no other text."
+        "- SKIP: Balance brought forward, Interest Rate, headers, footers, blank rows.\n\n"
+        "Output ONLY valid JSON lines, no markdown, no explanation."
     )
-    for page_name, page_bytes in page_images:
-        page_b64 = base64.standard_b64encode(page_bytes).decode()
+
+    # Process in batches
+    for batch_start in range(0, len(page_images), BATCH_SIZE):
+        batch = page_images[batch_start:batch_start + BATCH_SIZE]
+        logger.info(f"Processing batch pages {batch_start+1}-{batch_start+len(batch)} of {len(page_images)}")
+
+        content_blocks = []
+        for page_name, page_bytes in batch:
+            page_b64 = base64.standard_b64encode(page_bytes).decode()
+            content_blocks.append({
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/jpeg", "data": page_b64}
+            })
+        content_blocks.append({"type": "text", "text": prompt_prefix})
+
         try:
             response = client.messages.create(
                 model="claude-sonnet-4-5",
-                max_tokens=4096,
-                messages=[{"role": "user", "content": [
-                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": page_b64}},
-                    {"type": "text", "text": prompt}
-                ]}]
+                max_tokens=8192,
+                messages=[{"role": "user", "content": content_blocks}]
             )
-            for line in response.content[0].text.strip().splitlines():
+            raw_text = response.content[0].text.strip()
+            logger.info(f"Batch {batch_start}: {len(raw_text)} chars returned")
+
+            batch_count = 0
+            for line in raw_text.splitlines():
                 line = line.strip()
                 if not line.startswith('{'):
                     continue
@@ -115,13 +134,16 @@ def _capitec_via_vision(page_images, invert_amounts):
                     except ValueError:
                         pass
                     transactions.append({'Date': date, 'Description': desc, 'Amount': amt})
+                    batch_count += 1
                 except json.JSONDecodeError:
                     pass
+            logger.info(f"Batch {batch_start}: extracted {batch_count} transactions")
+
         except Exception as e:
-            logger.error(f"Vision error on {page_name}: {e}", exc_info=True)
-            # Re-raise so the caller knows something went wrong
-            raise RuntimeError(f"Capitec Vision API failed on page {page_name}: {e}") from e
-    logger.info(f"Capitec Vision: {len(transactions)} transactions")
+            logger.error(f"Vision batch error at page {batch_start}: {e}", exc_info=True)
+            raise RuntimeError(f"Capitec Vision API failed: {e}") from e
+
+    logger.info(f"Capitec Vision total: {len(transactions)} transactions")
     return transactions
 
 
@@ -534,6 +556,38 @@ def convert():
             'transactions': f['transactions']
         })
 
+
+
+@app.route('/debug', methods=['GET'])
+def debug():
+    """Debug endpoint to check environment and API connectivity"""
+    import sys
+    info = {
+        'python': sys.version,
+        'api_key_set': bool(os.environ.get('ANTHROPIC_API_KEY', '')),
+        'api_key_prefix': os.environ.get('ANTHROPIC_API_KEY', '')[:8] + '...' if os.environ.get('ANTHROPIC_API_KEY') else 'NOT SET',
+    }
+    # Test anthropic import
+    try:
+        import anthropic
+        info['anthropic_version'] = anthropic.__version__
+        info['anthropic_import'] = 'OK'
+    except Exception as e:
+        info['anthropic_import'] = str(e)
+    
+    # Test a minimal API call
+    try:
+        client = anthropic.Anthropic()
+        resp = client.messages.create(
+            model="claude-sonnet-4-5",
+            max_tokens=10,
+            messages=[{"role": "user", "content": "hi"}]
+        )
+        info['api_call'] = 'OK - ' + resp.content[0].text
+    except Exception as e:
+        info['api_call'] = 'FAILED: ' + str(e)
+    
+    return jsonify(info)
 
 @app.route('/health')
 def health():
