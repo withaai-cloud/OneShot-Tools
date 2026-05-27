@@ -58,12 +58,14 @@ def extract_capitec_transactions(file_bytes, invert_amounts=False):
 
     api_key = os.environ.get('ANTHROPIC_API_KEY', '')
     if api_key:
-        transactions = _capitec_via_vision(page_images, invert_amounts)
-        if transactions:
-            return transactions
-        logger.warning("Vision API returned 0 — falling back to OCR")
-
-    return _capitec_via_ocr(page_images, invert_amounts)
+        # Vision API is available — use it (no OCR fallback, OCR is too unreliable for this format)
+        return _capitec_via_vision(page_images, invert_amounts)
+    else:
+        logger.warning("ANTHROPIC_API_KEY not set — Capitec requires Vision API to convert")
+        raise RuntimeError(
+            "Capitec statements require the Vision API. "
+            "Please ensure ANTHROPIC_API_KEY is set in your Vercel environment variables."
+        )
 
 
 def _capitec_via_vision(page_images, invert_amounts):
@@ -87,7 +89,7 @@ def _capitec_via_vision(page_images, invert_amounts):
         page_b64 = base64.standard_b64encode(page_bytes).decode()
         try:
             response = client.messages.create(
-                model="claude-sonnet-4-20250514",
+                model="claude-sonnet-4-5",
                 max_tokens=4096,
                 messages=[{"role": "user", "content": [
                     {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": page_b64}},
@@ -116,7 +118,9 @@ def _capitec_via_vision(page_images, invert_amounts):
                 except json.JSONDecodeError:
                     pass
         except Exception as e:
-            logger.error(f"Vision error on {page_name}: {e}")
+            logger.error(f"Vision error on {page_name}: {e}", exc_info=True)
+            # Re-raise so the caller knows something went wrong
+            raise RuntimeError(f"Capitec Vision API failed on page {page_name}: {e}") from e
     logger.info(f"Capitec Vision: {len(transactions)} transactions")
     return transactions
 
@@ -347,7 +351,7 @@ def extract_via_vision(pdf_path, invert_amounts=False):
 
         try:
             response = client.messages.create(
-                model="claude-sonnet-4-20250514",
+                model="claude-sonnet-4-5",
                 max_tokens=4096,
                 messages=[{"role": "user", "content": [
                     {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": img_b64}},
