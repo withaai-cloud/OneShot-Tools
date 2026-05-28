@@ -220,6 +220,30 @@ def _capitec_via_ocr(page_images, invert_amounts):
     logger.info(f"Capitec OCR: {len(transactions)} transactions")
     return transactions
 
+
+def extract_capitec_pdf_vision(pdf_path, invert_amounts=False):
+    """Handle Capitec statements that are image-based PDFs (not ZIP).
+    Renders each page to JPEG and sends to Vision API in batches.
+    """
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        raise RuntimeError("pypdfium2 not installed — cannot process image-based Capitec PDF")
+
+    page_images = []
+    doc = pdfium.PdfDocument(pdf_path)
+    for i in range(len(doc)):
+        page = doc[i]
+        bitmap = page.render(scale=2)
+        pil_img = bitmap.to_pil()
+        buf = io.BytesIO()
+        pil_img.save(buf, format='JPEG', quality=85)
+        page_images.append((f"{i+1}.jpeg", buf.getvalue()))
+
+    logger.info(f"Capitec PDF: rendered {len(page_images)} pages")
+    return _capitec_via_vision(page_images, invert_amounts)
+
+
 # ─────────────────────────────────────────────
 # Standard Bank parser
 # ─────────────────────────────────────────────
@@ -406,10 +430,12 @@ def extract_via_vision(pdf_path, invert_amounts=False):
 # ─────────────────────────────────────────────
 
 def extract_transactions(file_bytes, filename, invert_amounts=False):
+    # Capitec ZIP format (most common)
     if is_capitec_zip(file_bytes):
-        logger.info("Detected Capitec (ZIP of images)")
+        logger.info("Detected Capitec ZIP format")
         return extract_capitec_transactions(file_bytes, invert_amounts)
 
+    # Regular PDF
     import pdfplumber
     with tempfile.NamedTemporaryFile(suffix='.pdf', delete=False) as tmp:
         tmp.write(file_bytes)
@@ -417,11 +443,22 @@ def extract_transactions(file_bytes, filename, invert_amounts=False):
 
     try:
         text = ''
-        with pdfplumber.open(tmp_path) as pdf:
-            for page in pdf.pages[:3]:
-                text += (page.extract_text() or '')
+        try:
+            with pdfplumber.open(tmp_path) as pdf:
+                for page in pdf.pages[:3]:
+                    text += (page.extract_text() or '')
+        except Exception as e:
+            logger.warning(f"pdfplumber failed: {e}")
 
         bank = detect_bank(text)
+
+        # Capitec PDF (image-based PDF instead of ZIP)
+        fname_lower = filename.lower()
+        is_capitec_name = 'capitec' in fname_lower or 'account_statement' in fname_lower or 'account statement' in fname_lower
+        if bank == 'CAPITEC' or (is_capitec_name and not text.strip()):
+            logger.info(f"Detected Capitec PDF format for {filename}")
+            return extract_capitec_pdf_vision(tmp_path, invert_amounts)
+
         logger.info(f"Detected bank: {bank} for {filename}")
 
         if not text.strip():
@@ -510,7 +547,7 @@ def convert():
             return jsonify({'error': f"Failed to process {filename}: {str(e)}"}), 500
 
         if not transactions:
-            return jsonify({'error': f"No transactions found in {filename}. Bank detected, API key set: {bool(os.environ.get('ANTHROPIC_API_KEY'))}, is_zip: {is_capitec_zip(file_bytes)}"}), 400
+            return jsonify({'error': f"No transactions found in {filename}. Please check the file is a valid bank statement."}), 400
 
         all_transactions.extend(transactions)
 
