@@ -510,7 +510,7 @@ def convert():
             return jsonify({'error': f"Failed to process {filename}: {str(e)}"}), 500
 
         if not transactions:
-            return jsonify({'error': f"No transactions found in {filename}. Please check the format."}), 400
+            return jsonify({'error': f"No transactions found in {filename}. Bank detected, API key set: {bool(os.environ.get('ANTHROPIC_API_KEY'))}, is_zip: {is_capitec_zip(file_bytes)}"}), 400
 
         all_transactions.extend(transactions)
 
@@ -565,28 +565,35 @@ def debug():
     info = {
         'python': sys.version,
         'api_key_set': bool(os.environ.get('ANTHROPIC_API_KEY', '')),
-        'api_key_prefix': os.environ.get('ANTHROPIC_API_KEY', '')[:8] + '...' if os.environ.get('ANTHROPIC_API_KEY') else 'NOT SET',
+        'api_key_prefix': (os.environ.get('ANTHROPIC_API_KEY', '')[:8] + '...') if os.environ.get('ANTHROPIC_API_KEY') else 'NOT SET',
     }
-    # Test anthropic import
     try:
-        import anthropic
         info['anthropic_version'] = anthropic.__version__
         info['anthropic_import'] = 'OK'
     except Exception as e:
         info['anthropic_import'] = str(e)
-    
-    # Test a minimal API call
     try:
         client = anthropic.Anthropic()
         resp = client.messages.create(
             model="claude-sonnet-4-5",
-            max_tokens=10,
-            messages=[{"role": "user", "content": "hi"}]
+            max_tokens=50,
+            messages=[{"role": "user", "content": "Reply with exactly this JSON line and nothing else: {\"date\": \"01/01/2025\", \"description\": \"Test\", \"amount\": \"100.00\"}"}]
         )
-        info['api_call'] = 'OK - ' + resp.content[0].text
+        raw = resp.content[0].text.strip()
+        info['api_call_raw'] = raw
+        # Try to parse it
+        parsed = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if line.startswith('{'):
+                try:
+                    parsed.append(json.loads(line))
+                except:
+                    pass
+        info['api_call_parsed'] = parsed
+        info['api_call'] = 'OK' if parsed else 'RESPONSE NOT PARSEABLE'
     except Exception as e:
         info['api_call'] = 'FAILED: ' + str(e)
-    
     return jsonify(info)
 
 @app.route('/health')
