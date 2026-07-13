@@ -355,16 +355,90 @@ def extract_absa_transactions_text(pdf_path, invert_amounts=False):
 # FNB parser
 # ─────────────────────────────────────────────
 
+_FNB_MONTHS = {
+    # Afrikaans (abbrev + full) and English (abbrev + full) -> month number
+    'jan': 1, 'januarie': 1, 'january': 1,
+    'feb': 2, 'februarie': 2, 'february': 2,
+    'mrt': 3, 'maart': 3, 'mar': 3, 'march': 3,
+    'apr': 4, 'april': 4,
+    'mei': 5, 'may': 5,
+    'jun': 6, 'junie': 6, 'june': 6,
+    'jul': 7, 'julie': 7, 'july': 7,
+    'aug': 8, 'augustus': 8, 'august': 8,
+    'sep': 9, 'september': 9,
+    'okt': 10, 'oktober': 10, 'oct': 10, 'october': 10,
+    'nov': 11, 'november': 11,
+    'des': 12, 'desember': 12, 'dec': 12, 'december': 12,
+}
+
+_FNB_LEGACY_RE = re.compile(
+    r'(\d{2}\s+\w{3}\s+\d{4}|\d{2}/\d{2}/\d{4})\s+(.+?)\s+(-?[\d,]+\.\d{2})\s*$'
+)
+
+# Afrikaans/no-year style: "20Apr Description 1,234.56Kt 5,678.90" (Kt/Dt
+# suffix marks credit/debit, attached directly to either the amount or the
+# running balance, no space, no year on the line itself). Some rows carry a
+# 3rd trailing number for "Opgeloopte Bankkoste" (accrued fees running
+# total) — that optional group absorbs it so it isn't mistaken for the
+# balance.
+_FNB_KTDT_RE = re.compile(
+    r'^(\d{1,2})\s?([A-Za-z]{3,9})\s+(.+?)\s+(-?[\d,]+\.\d{2})\s?(Kt|Dt)?\s+'
+    r'(-?[\d,]+\.\d{2})\s?(Kt|Dt)?(?:\s+-?[\d,]+\.\d{2})?\s*$',
+    re.IGNORECASE
+)
+
+
+def _fnb_month_year_map(full_text):
+    """Build a {month_number: year} map from the statement period line, e.g.
+    'Staat Periode :16April2019tot 16Mei2019'. Falls back to the statement
+    date line, then to the current year if nothing is found."""
+    m = re.search(
+        r'Staat\s*Periode\s*:?\s*(\d{1,2})\s*([A-Za-z]+)\s*(\d{4})\s*tot\s*'
+        r'(\d{1,2})\s*([A-Za-z]+)\s*(\d{4})',
+        full_text, re.IGNORECASE
+    )
+    if m:
+        start_month = _FNB_MONTHS.get(m.group(2).lower()[:3])
+        start_year = int(m.group(3))
+        end_month = _FNB_MONTHS.get(m.group(5).lower()[:3])
+        end_year = int(m.group(6))
+        if start_month and end_month:
+            year_map = {}
+            if start_year == end_year:
+                for mo in range(1, 13):
+                    year_map[mo] = start_year
+            else:
+                # Statement crosses a year boundary (e.g. Dec -> Jan)
+                mo = start_month
+                while True:
+                    year_map[mo] = start_year
+                    if mo == end_month:
+                        break
+                    mo = mo % 12 + 1
+                for mo in range(1, 13):
+                    year_map.setdefault(mo, end_year)
+            return year_map
+
+    m = re.search(r'Staatdatum\s*:?\s*(\d{1,2})\s*([A-Za-z]+)\s*(\d{4})', full_text, re.IGNORECASE)
+    if m:
+        year = int(m.group(3))
+        return {mo: year for mo in range(1, 13)}
+
+    return {mo: datetime.now().year for mo in range(1, 13)}
+
+
 def extract_fnb_transactions(pdf_path, invert_amounts=False):
     import pdfplumber
     transactions = []
     with pdfplumber.open(pdf_path) as pdf:
+        full_text = '\n'.join((page.extract_text() or '') for page in pdf.pages)
+        year_map = _fnb_month_year_map(full_text)
+
         for page in pdf.pages:
-            for line in (page.extract_text() or '').splitlines():
-                m = re.match(
-                    r'(\d{2}\s+\w{3}\s+\d{4}|\d{2}/\d{2}/\d{4})\s+(.+?)\s+(-?[\d,]+\.\d{2})\s*$',
-                    line.strip()
-                )
+            for raw_line in (page.extract_text() or '').splitlines():
+                line = raw_line.strip()
+
+                m = _FNB_LEGACY_RE.match(line)
                 if m:
                     date_str, desc, amount = m.group(1), m.group(2).strip(), m.group(3)
                     try:
@@ -374,6 +448,29 @@ def extract_fnb_transactions(pdf_path, invert_amounts=False):
                     except ValueError:
                         pass
                     transactions.append({'Date': date_str, 'Description': desc, 'Amount': amount})
+                    continue
+
+                m = _FNB_KTDT_RE.match(line)
+                if m:
+                    day, month_name, desc, amount_str, amount_suffix, _balance, _balance_suffix = m.groups()
+                    month_num = _FNB_MONTHS.get(month_name.lower()[:3])
+                    if not month_num:
+                        continue
+                    year = year_map.get(month_num, datetime.now().year)
+                    date_str = f"{int(day):02d}/{month_num:02d}/{year}"
+
+                    try:
+                        v = float(amount_str.replace(',', ''))
+                        is_credit = (amount_suffix or '').lower() == 'kt'
+                        if not is_credit:
+                            v = -v
+                        if invert_amounts: v = -v
+                        amount = f"{v:,.2f}"
+                    except ValueError:
+                        amount = amount_str
+
+                    transactions.append({'Date': date_str, 'Description': desc.strip(), 'Amount': amount})
+
     logger.info(f"FNB: {len(transactions)} transactions")
     return transactions
 
