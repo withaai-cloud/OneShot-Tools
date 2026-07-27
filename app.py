@@ -265,25 +265,60 @@ def extract_standard_bank_transactions(pdf_path, invert_amounts=False):
     date_pat = re.compile(r'^\d{1,2}\s+[A-Za-z]{3}\s+\d{2,4}$')
     amount_pat = re.compile(r'^-?[\d,]+\.\d{2}$')
 
+    # Newer layout: date, description, amount AND balance all on a single line
+    # (e.g. "27 Jan 26 IMVUBU STEEL -5,155.28 558,976.52"), with the
+    # transaction type ("IB PAYMENT TO", "FEE: ...", "DEBIT TRANSFER", etc.)
+    # on the line immediately below. Deposits have no leading '-'; payments do.
+    consolidated_pat = re.compile(
+        r'^(\d{1,2}\s+[A-Za-z]{3}\s+\d{2,4})\s+(.+?)\s+(-?[\d,]+\.\d{2})\s+(-?[\d,]+\.\d{2})\s*$'
+    )
+
     with pdfplumber.open(pdf_path) as pdf:
         for page in pdf.pages:
             lines = (page.extract_text() or '').splitlines()
             i = 0
             while i < len(lines):
                 line = lines[i].strip()
+
+                m = consolidated_pat.match(line)
+                if m:
+                    date_str = parse_date(m.group(1))
+                    desc = m.group(2).strip()
+                    amount = m.group(3)
+                    # peek at the next line: if it's a type/category line
+                    # (not itself a new dated transaction), fold it in and
+                    # consume it; otherwise leave it for the next iteration.
+                    if i + 1 < len(lines):
+                        nxt = lines[i + 1].strip()
+                        if nxt and not date_pat.match(nxt) and not consolidated_pat.match(nxt):
+                            if nxt.lower() != desc.lower():
+                                desc = f"{desc} - {nxt}"
+                            i += 1
+                    i += 1
+                    if date_str and amount:
+                        try:
+                            v = float(amount.replace(',', ''))
+                            if invert_amounts: v = -v
+                            amount = f"{v:,.2f}"
+                        except ValueError:
+                            pass
+                        transactions.append({'Date': date_str, 'Description': desc, 'Amount': amount})
+                    continue
+
                 if date_pat.match(line):
                     date_str = parse_date(line)
                     desc_parts, amount = [], None
                     j = i + 1
+                    found_amount = False
                     while j < len(lines) and j < i + 10:
                         nxt = lines[j].strip()
                         if amount_pat.match(nxt):
-                            amount = nxt; j += 1; break
+                            amount = nxt; j += 1; found_amount = True; break
                         if nxt and not date_pat.match(nxt):
                             desc_parts.append(nxt)
                         j += 1
-                    i = j
-                    if date_str and amount and desc_parts:
+                    if found_amount and date_str and amount and desc_parts:
+                        i = j
                         desc = desc_parts[0]
                         try:
                             v = float(amount.replace(',', ''))
@@ -292,6 +327,12 @@ def extract_standard_bank_transactions(pdf_path, invert_amounts=False):
                         except ValueError:
                             pass
                         transactions.append({'Date': date_str, 'Description': desc, 'Amount': amount})
+                    else:
+                        # No standalone amount found nearby — this bare date
+                        # (e.g. a letterhead print-date) isn't a real
+                        # transaction row. Advance by one line only, so we
+                        # don't skip past real transactions further down.
+                        i += 1
                 else:
                     i += 1
     logger.info(f"Standard Bank: {len(transactions)} transactions")
