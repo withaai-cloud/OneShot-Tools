@@ -358,27 +358,137 @@ def extract_absa_transactions_text(pdf_path, invert_amounts=False):
     date_pat = re.compile(r'^\d{2}/\d{2}/\d{4}$')
     amount_pat = re.compile(r'^-?[\d,]+\.\d{2}$')
 
+    # Newer "Digital Instant Business" layout: date, description, an
+    # optional per-line Charge (amount + single-letter type, e.g. "5.00 T"),
+    # the transaction's Debit/Credit amount, and the running Balance are all
+    # on one line (SA formatting: space as thousands separator, period as
+    # decimal — distinct from the older comma-grouped Tjekrekeningstaat
+    # format below). No explicit +/- sign is shown, so credit vs debit is
+    # inferred from the running-balance delta.
+    digital_date_re = re.compile(r'^(\d{1,2}/\d{1,2}/\d{4})\s+(.+)$')
+    amount_token_re = re.compile(r'-?\d{1,3}(?:\s\d{3})*\.\d{2}')
+    charge_letters = {'A', 'C', 'M', 'S', 'T'}
+    footer_markers = (
+        'ABSA Bank Limited', 'Authorised Financial Services', 'Registration Number',
+        'CSP001', 'BATRADI', 'Page ', 'Tax Invoice', 'Your transactions',
+        'Date Transaction Description', 'Cheque Account Number:', 'Return address:',
+        'eStamp', 'General Enquiries', 'Absa Bank Ltd', 'Our Privacy Notice',
+        'YOUR PRICING PLAN', 'CREDIT  INTEREST RATE', 'CREDIT INTEREST RATE',
+        'ABSA BUSINESS BANKING', 'CHARGE:', '* = VAT', '08600 08600',
+    )
+
+    def is_footer(s):
+        return any(marker in s for marker in footer_markers)
+
+    def parse_digital_line(rest):
+        """Given the text after the date, return (desc, amount_str_or_None,
+        balance_str_or_None). amount_str is the real Debit/Credit amount
+        (charge amounts like '5.00 T' are recognised and excluded)."""
+        matches = list(amount_token_re.finditer(rest))
+        if not matches:
+            return rest.strip(), None, None
+        non_charge = []
+        for m in matches:
+            after = rest[m.end():].lstrip()
+            if after[:1] in charge_letters and (len(after) == 1 or not after[1].isalnum()):
+                continue  # this token is a per-line Charge amount, skip it
+            non_charge.append(m.group())
+        desc = rest[:matches[0].start()].strip()
+        if not non_charge:
+            return desc, None, None
+        balance = non_charge[-1]
+        amount = non_charge[-2] if len(non_charge) >= 2 else None
+        return desc, amount, balance
+
+    running_balance = None
+
     with pdfplumber.open(pdf_path) as pdf:
         for page in pdf.pages:
             lines = (page.extract_text() or '').splitlines()
             i = 0
             while i < len(lines):
-                line = fix_absa_text(lines[i].strip())
+                raw_line = lines[i].strip()
+                line = fix_absa_text(raw_line)
+
+                m = digital_date_re.match(line)
+                if m:
+                    date_str = m.group(1)
+                    desc, amount_str, balance_str = parse_digital_line(m.group(2))
+
+                    # fold in continuation lines (card/merchant detail,
+                    # effective date, payer name, etc.)
+                    parts = [desc] if desc else []
+                    j = i + 1
+                    folded = 0
+                    while (j < len(lines) and folded < 4):
+                        nxt_raw = lines[j].strip()
+                        nxt = fix_absa_text(nxt_raw)
+                        if not nxt or digital_date_re.match(nxt) or date_pat.match(nxt) or is_footer(nxt):
+                            break
+                        parts.append(nxt)
+                        j += 1
+                        folded += 1
+                    i = j
+                    full_desc = ' '.join(p for p in parts if p).strip()
+
+                    if balance_str is None:
+                        continue  # no usable data on this line at all
+
+                    try:
+                        balance_val = float(balance_str.replace(' ', ''))
+                    except ValueError:
+                        continue
+
+                    if amount_str is None:
+                        # Fee-only / informational line (e.g. SMS notice,
+                        # "Proof Of Pmt Email") — no immediate balance
+                        # change, and any 'Bal Brought Forward' opening row.
+                        running_balance = balance_val
+                        continue
+
+                    try:
+                        amt_val = float(amount_str.replace(' ', ''))
+                    except ValueError:
+                        running_balance = balance_val
+                        continue
+
+                    if running_balance is None:
+                        # No opening balance seen yet — fall back to a
+                        # description keyword heuristic.
+                        is_credit = any(k in full_desc.lower() for k in ('credit', ' cr ', 'refund'))
+                    else:
+                        if abs((running_balance + amt_val) - balance_val) < 0.02:
+                            is_credit = True
+                        elif abs((running_balance - amt_val) - balance_val) < 0.02:
+                            is_credit = False
+                        else:
+                            is_credit = any(k in full_desc.lower() for k in ('credit', ' cr ', 'refund'))
+
+                    running_balance = balance_val
+                    v = amt_val if is_credit else -amt_val
+                    if invert_amounts: v = -v
+                    transactions.append({
+                        'Date': date_str, 'Description': full_desc,
+                        'Amount': f"{v:,.2f}"
+                    })
+                    continue
+
                 if date_pat.match(line):
                     date_str = line
                     desc_parts, amount = [], None
                     j = i + 1
+                    found_amount = False
                     while j < len(lines) and j < i + 15:
                         nxt = fix_absa_text(lines[j].strip())
                         if amount_pat.match(nxt) and not desc_parts:
                             j += 1; continue
                         if amount_pat.match(nxt) and desc_parts:
-                            amount = nxt; j += 1; break
+                            amount = nxt; j += 1; found_amount = True; break
                         if nxt and not date_pat.match(nxt):
                             desc_parts.append(nxt)
                         j += 1
-                    i = j
-                    if date_str and amount and desc_parts:
+                    if found_amount and date_str and amount and desc_parts:
+                        i = j
                         desc = ' '.join(desc_parts)
                         try:
                             v = float(amount.replace(',', ''))
@@ -387,6 +497,12 @@ def extract_absa_transactions_text(pdf_path, invert_amounts=False):
                         except ValueError:
                             pass
                         transactions.append({'Date': date_str, 'Description': desc, 'Amount': amount})
+                    else:
+                        # No standalone amount found nearby — likely a
+                        # false-positive bare date (e.g. an eStamp print
+                        # date in the letterhead). Advance one line only so
+                        # we don't skip past real transactions further down.
+                        i += 1
                 else:
                     i += 1
     logger.info(f"ABSA: {len(transactions)} transactions")
