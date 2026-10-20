@@ -544,6 +544,17 @@ _FNB_KTDT_RE = re.compile(
     re.IGNORECASE
 )
 
+# Rows whose description is missing from the PDF text layer: "11 Jul 1.98
+# 8,321.70Kt". On newer FNB statements the '#' bank-charge descriptions
+# (e.g. "#Diensfooi #Int Pymt Fee-99.00 Netfl", "#Maandelike Diens Fooi")
+# are embedded as small bitmap images, so only the date, amount and balance
+# come through as text. Tried only after the patterns above fail.
+_FNB_NODESC_RE = re.compile(
+    r'^(\d{1,2})\s?([A-Za-z]{3,9})\s+(-?[\d,]+\.\d{2})\s?(Kt|Dt)?\s+'
+    r'(-?[\d,]+\.\d{2})\s?(Kt|Dt)?(?:\s+-?[\d,]+\.\d{2})?\s*$',
+    re.IGNORECASE
+)
+
 
 def _fnb_month_year_map(full_text):
     """Build a {month_number: year} map from the statement period line, e.g.
@@ -627,6 +638,32 @@ def extract_fnb_transactions(pdf_path, invert_amounts=False):
                         amount = amount_str
 
                     transactions.append({'Date': date_str, 'Description': desc.strip(), 'Amount': amount})
+                    continue
+
+                # Fallback: date + amount + balance with no description text
+                # (the '#' bank-charge rows whose description is an image).
+                m = _FNB_NODESC_RE.match(line)
+                if m:
+                    day, month_name, amount_str, amount_suffix, _balance, _balance_suffix = m.groups()
+                    month_num = _FNB_MONTHS.get(month_name.lower()[:3])
+                    if not month_num:
+                        continue
+                    year = year_map.get(month_num, datetime.now().year)
+                    date_str = f"{int(day):02d}/{month_num:02d}/{year}"
+
+                    try:
+                        v = float(amount_str.replace(',', ''))
+                        is_credit = (amount_suffix or '').lower() == 'kt'
+                        if not is_credit:
+                            v = -v
+                        # No Kt on the amount = debit; these rows are bank charges
+                        desc = '(description not readable in PDF)' if is_credit else '#Bank Charge'
+                        if invert_amounts: v = -v
+                        amount = f"{v:,.2f}"
+                    except ValueError:
+                        amount, desc = amount_str, '#Bank Charge'
+
+                    transactions.append({'Date': date_str, 'Description': desc, 'Amount': amount})
 
     logger.info(f"FNB: {len(transactions)} transactions")
     return transactions
