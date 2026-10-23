@@ -38,6 +38,28 @@ def detect_bank(text):
         return 'ABSA'
     return 'UNKNOWN'
 
+
+_LETTERHEAD_MARKERS = [
+    ('NEDBANK',  re.compile(r'nedbank', re.I)),
+    ('CAPITEC',  re.compile(r'capitec', re.I)),
+    ('STANDARD', re.compile(r'standard\s*bank|standardbank\.co\.za', re.I)),
+    ('FNB',      re.compile(r'\bfnb\b|first national bank', re.I)),
+    ('ABSA',     re.compile(r'\babsa\b|tjekrekeningstaat', re.I)),
+]
+
+def detect_bank_by_letterhead(first_page_text):
+    """Pick the bank whose name appears EARLIEST on page 1. The letterhead
+    comes before any transactions, so a merchant/payee name further down
+    (e.g. 'CAPITEC ... CASH SWOP' inside a Nedbank or ABSA statement) can no
+    longer override the real issuer. Returns 'UNKNOWN' when nothing matches,
+    in which case the caller falls back to the older detect_bank()."""
+    best, best_pos = 'UNKNOWN', None
+    for name, pat in _LETTERHEAD_MARKERS:
+        m = pat.search(first_page_text or '')
+        if m and (best_pos is None or m.start() < best_pos):
+            best, best_pos = name, m.start()
+    return best
+
 # ─────────────────────────────────────────────
 # Capitec parser (ZIP of JPEGs)
 # ─────────────────────────────────────────────
@@ -336,6 +358,88 @@ def extract_standard_bank_transactions(pdf_path, invert_amounts=False):
                 else:
                     i += 1
     logger.info(f"Standard Bank: {len(transactions)} transactions")
+    return transactions
+
+# ─────────────────────────────────────────────
+# Nedbank parser
+# ─────────────────────────────────────────────
+
+# Row layout: [Tranlistno] Date Description Fees(R) Debits(R) Credits(R) Balance(R)
+# Nothing marks a row as debit or credit, and the Fees column holds two kinds
+# of value: a per-row fee shown for information (e.g. "3.50" next to a card
+# purchase, billed separately and NOT deducted on that row) and a fee that IS
+# deducted on that row (marked with a trailing '*', e.g. "202.00*"). So the
+# real amount and its sign are taken from the running-balance change, and the
+# printed numbers are only used to confirm it.
+_NED_ROW_RE = re.compile(r'^(?:\d{6}\s+)?(\d{2}/\d{2}/\d{4})\s*(.*)$')
+_NED_TAIL_RE = re.compile(
+    r'((?:(?<![\w.,])-?\d{1,3}(?:,\d{3})*\.\d{2}\*?\s*)+)$'
+)
+_NED_NUM_RE = re.compile(r'-?\d{1,3}(?:,\d{3})*\.\d{2}')
+
+
+def extract_nedbank_transactions(pdf_path, invert_amounts=False):
+    import pdfplumber
+    transactions = []
+    prev_balance = None
+    unmatched = 0
+
+    with pdfplumber.open(pdf_path) as pdf:
+        for page in pdf.pages:
+            for raw_line in (page.extract_text() or '').splitlines():
+                m = _NED_ROW_RE.match(raw_line.strip())
+                if not m:
+                    continue
+                date_str, rest = m.group(1), m.group(2).strip()
+
+                tail = _NED_TAIL_RE.search(rest)
+                if not tail:
+                    continue
+                desc = rest[:tail.start()].strip()
+                nums = [float(n.replace(',', '')) for n in _NED_NUM_RE.findall(tail.group(1))]
+                if not nums:
+                    continue
+                balance, others = nums[-1], nums[:-1]
+
+                # "Openingbalance 0.00" / "Opening balance" row: just seeds the chain
+                if desc.lower().replace(' ', '').startswith('openingbalance'):
+                    prev_balance = balance
+                    continue
+
+                if prev_balance is None:
+                    # no opening balance seen (statement continues from an earlier
+                    # page we don't have): take the last printed amount, sign unknown
+                    if not others:
+                        prev_balance = balance
+                        continue
+                    amt = others[-1]
+                    unmatched += 1
+                else:
+                    delta = round(balance - prev_balance, 2)
+                    if abs(delta) < 0.005:
+                        # balance unchanged: informational line (e.g. a VAT note
+                        # showing 0.00) — no money moved, so no transaction
+                        prev_balance = balance
+                        continue
+                    if any(abs(abs(o) - abs(delta)) < 0.005 for o in others):
+                        amt = delta
+                    else:
+                        # printed numbers don't explain the balance change; trust
+                        # the balance but flag it so it can be looked at
+                        amt = delta
+                        unmatched += 1
+                        logger.warning(f"Nedbank: row '{desc}' on {date_str} amount "
+                                       f"{delta} not among printed numbers {others}")
+                prev_balance = balance
+
+                v = -amt if invert_amounts else amt
+                transactions.append({
+                    'Date': date_str,
+                    'Description': desc,
+                    'Amount': f"{v:,.2f}",
+                })
+
+    logger.info(f"Nedbank: {len(transactions)} transactions ({unmatched} unmatched)")
     return transactions
 
 # ─────────────────────────────────────────────
@@ -734,14 +838,21 @@ def extract_transactions(file_bytes, filename, invert_amounts=False):
 
     try:
         text = ''
+        first_page_text = ''
         try:
             with pdfplumber.open(tmp_path) as pdf:
-                for page in pdf.pages[:3]:
-                    text += (page.extract_text() or '')
+                for pi, page in enumerate(pdf.pages[:3]):
+                    page_text = page.extract_text() or ''
+                    if pi == 0:
+                        first_page_text = page_text
+                    text += page_text
         except Exception as e:
             logger.warning(f"pdfplumber failed: {e}")
 
-        bank = detect_bank(text)
+        # Letterhead (page 1) first; the older whole-text check is the fallback
+        bank = detect_bank_by_letterhead(first_page_text)
+        if bank == 'UNKNOWN':
+            bank = detect_bank(text)
 
         # Capitec PDF (image-based PDF instead of ZIP)
         fname_lower = filename.lower()
@@ -754,6 +865,8 @@ def extract_transactions(file_bytes, filename, invert_amounts=False):
 
         if not text.strip():
             return extract_via_vision(tmp_path, invert_amounts)
+        if bank == 'NEDBANK':
+            return extract_nedbank_transactions(tmp_path, invert_amounts)
         if bank == 'STANDARD':
             return extract_standard_bank_transactions(tmp_path, invert_amounts)
         if bank == 'ABSA':
