@@ -38,6 +38,28 @@ def detect_bank(text):
         return 'ABSA'
     return 'UNKNOWN'
 
+
+_LETTERHEAD_MARKERS = [
+    ('NEDBANK',  re.compile(r'nedbank', re.I)),
+    ('CAPITEC',  re.compile(r'capitec', re.I)),
+    ('STANDARD', re.compile(r'standard\s*bank|standardbank\.co\.za', re.I)),
+    ('FNB',      re.compile(r'\bfnb\b|first national bank', re.I)),
+    ('ABSA',     re.compile(r'\babsa\b|tjekrekeningstaat', re.I)),
+]
+
+def detect_bank_by_letterhead(first_page_text):
+    """Pick the bank whose name appears EARLIEST on page 1. The letterhead
+    comes before any transactions, so a merchant/payee name further down
+    (e.g. 'CAPITEC ... CASH SWOP' inside a Nedbank or ABSA statement) can no
+    longer override the real issuer. Returns 'UNKNOWN' when nothing matches,
+    in which case the caller falls back to the older detect_bank()."""
+    best, best_pos = 'UNKNOWN', None
+    for name, pat in _LETTERHEAD_MARKERS:
+        m = pat.search(first_page_text or '')
+        if m and (best_pos is None or m.start() < best_pos):
+            best, best_pos = name, m.start()
+    return best
+
 # ─────────────────────────────────────────────
 # Capitec parser (ZIP of JPEGs)
 # ─────────────────────────────────────────────
@@ -339,6 +361,88 @@ def extract_standard_bank_transactions(pdf_path, invert_amounts=False):
     return transactions
 
 # ─────────────────────────────────────────────
+# Nedbank parser
+# ─────────────────────────────────────────────
+
+# Row layout: [Tranlistno] Date Description Fees(R) Debits(R) Credits(R) Balance(R)
+# Nothing marks a row as debit or credit, and the Fees column holds two kinds
+# of value: a per-row fee shown for information (e.g. "3.50" next to a card
+# purchase, billed separately and NOT deducted on that row) and a fee that IS
+# deducted on that row (marked with a trailing '*', e.g. "202.00*"). So the
+# real amount and its sign are taken from the running-balance change, and the
+# printed numbers are only used to confirm it.
+_NED_ROW_RE = re.compile(r'^(?:\d{6}\s+)?(\d{2}/\d{2}/\d{4})\s*(.*)$')
+_NED_TAIL_RE = re.compile(
+    r'((?:(?<![\w.,])-?\d{1,3}(?:,\d{3})*\.\d{2}\*?\s*)+)$'
+)
+_NED_NUM_RE = re.compile(r'-?\d{1,3}(?:,\d{3})*\.\d{2}')
+
+
+def extract_nedbank_transactions(pdf_path, invert_amounts=False):
+    import pdfplumber
+    transactions = []
+    prev_balance = None
+    unmatched = 0
+
+    with pdfplumber.open(pdf_path) as pdf:
+        for page in pdf.pages:
+            for raw_line in (page.extract_text() or '').splitlines():
+                m = _NED_ROW_RE.match(raw_line.strip())
+                if not m:
+                    continue
+                date_str, rest = m.group(1), m.group(2).strip()
+
+                tail = _NED_TAIL_RE.search(rest)
+                if not tail:
+                    continue
+                desc = rest[:tail.start()].strip()
+                nums = [float(n.replace(',', '')) for n in _NED_NUM_RE.findall(tail.group(1))]
+                if not nums:
+                    continue
+                balance, others = nums[-1], nums[:-1]
+
+                # "Openingbalance 0.00" / "Opening balance" row: just seeds the chain
+                if desc.lower().replace(' ', '').startswith('openingbalance'):
+                    prev_balance = balance
+                    continue
+
+                if prev_balance is None:
+                    # no opening balance seen (statement continues from an earlier
+                    # page we don't have): take the last printed amount, sign unknown
+                    if not others:
+                        prev_balance = balance
+                        continue
+                    amt = others[-1]
+                    unmatched += 1
+                else:
+                    delta = round(balance - prev_balance, 2)
+                    if abs(delta) < 0.005:
+                        # balance unchanged: informational line (e.g. a VAT note
+                        # showing 0.00) — no money moved, so no transaction
+                        prev_balance = balance
+                        continue
+                    if any(abs(abs(o) - abs(delta)) < 0.005 for o in others):
+                        amt = delta
+                    else:
+                        # printed numbers don't explain the balance change; trust
+                        # the balance but flag it so it can be looked at
+                        amt = delta
+                        unmatched += 1
+                        logger.warning(f"Nedbank: row '{desc}' on {date_str} amount "
+                                       f"{delta} not among printed numbers {others}")
+                prev_balance = balance
+
+                v = -amt if invert_amounts else amt
+                transactions.append({
+                    'Date': date_str,
+                    'Description': desc,
+                    'Amount': f"{v:,.2f}",
+                })
+
+    logger.info(f"Nedbank: {len(transactions)} transactions ({unmatched} unmatched)")
+    return transactions
+
+# ─────────────────────────────────────────────
 # ABSA parser
 # ─────────────────────────────────────────────
 
@@ -555,13 +659,27 @@ _FNB_NODESC_RE = re.compile(
     re.IGNORECASE
 )
 
+# English "Fusion/Premier" layout (2025+): "01 Oct Description 2,600.00 14,817.88Cr"
+#   - credits carry a 'Cr' suffix on the AMOUNT, debits carry none
+#   - the BALANCE has 'Cr' when in credit; an overdrawn balance prints with NO
+#     suffix (e.g. "20,000.00 8,386.33"), so the suffix on the balance is optional
+#   - an optional 3rd trailing number is the accrued bank-charges column
+#   - the description may be absent (bank-charge rows whose text is an image):
+#     "02 Oct 6.00 9,282.47Cr"
+# No year on the row: it comes from "Statement Period : 30 September 2025 to ..."
+# Tried last, after every older pattern has failed to match the line.
+_FNB_CRDR_RE = re.compile(
+    r'^(\d{1,2})\s([A-Za-z]{3})\s+(?:(.+?)\s+)?(-?[\d,]+\.\d{2})(Cr|Dr)?\s+'
+    r'(-?[\d,]+\.\d{2})(Cr|Dr)?(?:\s+-?[\d,]+\.\d{2})?\s*$'
+)
+
 
 def _fnb_month_year_map(full_text):
     """Build a {month_number: year} map from the statement period line, e.g.
     'Staat Periode :16April2019tot 16Mei2019'. Falls back to the statement
     date line, then to the current year if nothing is found."""
     m = re.search(
-        r'Staat\s*Periode\s*:?\s*(\d{1,2})\s*([A-Za-z]+)\s*(\d{4})\s*tot\s*'
+        r'(?:Staat\s*Periode|Statement\s*Period)\s*:?\s*(\d{1,2})\s*([A-Za-z]+)\s*(\d{4})\s*(?:tot|to)\s*'
         r'(\d{1,2})\s*([A-Za-z]+)\s*(\d{4})',
         full_text, re.IGNORECASE
     )
@@ -576,18 +694,19 @@ def _fnb_month_year_map(full_text):
                 for mo in range(1, 13):
                     year_map[mo] = start_year
             else:
-                # Statement crosses a year boundary (e.g. Dec -> Jan)
-                mo = start_month
-                while True:
-                    year_map[mo] = start_year
+                # Statement crosses a year boundary (e.g. Dec -> Jan): months up
+                # to December get the start year, months after the rollover get
+                # the following year.
+                for step in range(13):
+                    mo = (start_month - 1 + step) % 12 + 1
+                    year_map[mo] = start_year + (start_month - 1 + step) // 12
                     if mo == end_month:
                         break
-                    mo = mo % 12 + 1
                 for mo in range(1, 13):
                     year_map.setdefault(mo, end_year)
             return year_map
 
-    m = re.search(r'Staatdatum\s*:?\s*(\d{1,2})\s*([A-Za-z]+)\s*(\d{4})', full_text, re.IGNORECASE)
+    m = re.search(r'(?:Staatdatum|Statement\s*Date)\s*:?\s*(\d{1,2})\s*([A-Za-z]+)\s*(\d{4})', full_text, re.IGNORECASE)
     if m:
         year = int(m.group(3))
         return {mo: year for mo in range(1, 13)}
@@ -664,6 +783,33 @@ def extract_fnb_transactions(pdf_path, invert_amounts=False):
                         amount, desc = amount_str, '#Bank Charge'
 
                     transactions.append({'Date': date_str, 'Description': desc, 'Amount': amount})
+                    continue
+
+                # Fallback: English Cr/Dr layout (FNB Fusion / Premier, 2025+)
+                m = _FNB_CRDR_RE.match(line)
+                if m:
+                    day, month_name, desc, amount_str, amount_suffix, _balance, _balance_suffix = m.groups()
+                    month_num = _FNB_MONTHS.get(month_name.lower()[:3])
+                    if not month_num:
+                        continue
+                    year = year_map.get(month_num, datetime.now().year)
+                    date_str = f"{int(day):02d}/{month_num:02d}/{year}"
+
+                    is_credit = (amount_suffix or '').lower() == 'cr'
+                    desc = (desc or '').strip()
+                    if not desc:
+                        # description is an image in the PDF (bank-charge rows)
+                        desc = '(description not readable in PDF)' if is_credit else '#Bank Charge'
+                    try:
+                        v = float(amount_str.replace(',', ''))
+                        if not is_credit:
+                            v = -v
+                        if invert_amounts: v = -v
+                        amount = f"{v:,.2f}"
+                    except ValueError:
+                        amount = amount_str
+
+                    transactions.append({'Date': date_str, 'Description': desc, 'Amount': amount})
 
     logger.info(f"FNB: {len(transactions)} transactions")
     return transactions
@@ -734,14 +880,21 @@ def extract_transactions(file_bytes, filename, invert_amounts=False):
 
     try:
         text = ''
+        first_page_text = ''
         try:
             with pdfplumber.open(tmp_path) as pdf:
-                for page in pdf.pages[:3]:
-                    text += (page.extract_text() or '')
+                for pi, page in enumerate(pdf.pages[:3]):
+                    page_text = page.extract_text() or ''
+                    if pi == 0:
+                        first_page_text = page_text
+                    text += page_text
         except Exception as e:
             logger.warning(f"pdfplumber failed: {e}")
 
-        bank = detect_bank(text)
+        # Letterhead (page 1) first; the older whole-text check is the fallback
+        bank = detect_bank_by_letterhead(first_page_text)
+        if bank == 'UNKNOWN':
+            bank = detect_bank(text)
 
         # Capitec PDF (image-based PDF instead of ZIP)
         fname_lower = filename.lower()
@@ -754,6 +907,8 @@ def extract_transactions(file_bytes, filename, invert_amounts=False):
 
         if not text.strip():
             return extract_via_vision(tmp_path, invert_amounts)
+        if bank == 'NEDBANK':
+            return extract_nedbank_transactions(tmp_path, invert_amounts)
         if bank == 'STANDARD':
             return extract_standard_bank_transactions(tmp_path, invert_amounts)
         if bank == 'ABSA':
